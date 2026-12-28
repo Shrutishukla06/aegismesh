@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -11,6 +12,7 @@ from aegis_backend.api.deps import get_current_node, get_db
 from aegis_backend.errors import APIError
 from aegis_backend.models import Node
 from aegis_backend.services.threat_reports import (
+    fetch_shared_threat_reports,
     get_threat_report,
     ingest_threat_report,
     list_threat_reports,
@@ -60,6 +62,22 @@ def submit_threat_report(
     )
 
 
+@agent_router.get("/threat-reports", response_model=list[ThreatReportRecord])
+def fetch_shared_reports(
+    after_received_at: datetime | None = Query(default=None),
+    after_id: UUID | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_db),
+    node: Node = Depends(get_current_node),
+) -> list[ThreatReportRecord]:
+    """Fetch reports authored by other nodes for independent verification."""
+    return fetch_shared_threat_reports(
+        session,
+        receiver=node,
+        after_received_at=after_received_at,
+        after_id=after_id,
+        limit=limit,
+    )
 @router.get("", response_model=list[ThreatReportRecord])
 def read_threat_reports(
     node: str | None = Query(default=None, max_length=64, description="Filter by node name"),

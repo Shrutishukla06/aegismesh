@@ -302,6 +302,18 @@ class ThreatReportRecord(SignedThreatReport):
     received_at: datetime
 
 
+class NodePublicIdentity(BaseModel):
+    """Read-only public signing identity for one registered node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: UUID
+    name: str
+    public_key: str | None = None
+    key_fingerprint: str | None = None
+    registered: bool
+
+
 class ThreatReportIngestResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

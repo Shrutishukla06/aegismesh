@@ -11,6 +11,7 @@ from aegis_backend.errors import APIError
 from aegis_backend.models import Node
 from aegis_backend.services.detections import detection_record, ingest_detection
 from aegis_backend.services.nodes import (
+    get_node_public_identity,
     policy_snapshot,
     register_node,
     touch_heartbeat,
@@ -23,6 +24,7 @@ from aegis_contracts import (
     DetectionReport,
     HeartbeatRequest,
     HeartbeatResponse,
+    NodePublicIdentity,
 )
 
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
@@ -78,6 +80,20 @@ def heartbeat(
     )
 
 
+@router.get("/nodes/{name}/identity", response_model=NodePublicIdentity)
+def read_node_public_identity(
+    name: str,
+    session: Session = Depends(get_db),
+    _node: Node = Depends(get_current_node),
+) -> NodePublicIdentity:
+    node = get_node_public_identity(session, name)
+    return NodePublicIdentity(
+        node_id=node.id,
+        name=node.name,
+        public_key=node.public_key,
+        key_fingerprint=node.key_fingerprint,
+        registered=node.registered_at is not None and node.public_key is not None,
+    )
 @router.post(
     "/detections",
     response_model=DetectionIngestResponse,

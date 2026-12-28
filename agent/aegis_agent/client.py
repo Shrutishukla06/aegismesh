@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import httpx
 from pydantic import ValidationError
 
@@ -15,6 +16,7 @@ from aegis_contracts import (
     HeartbeatResponse,
     SignedThreatReport,
     ThreatReportIngestResponse,
+    NodePublicIdentity,
     ThreatReportRecord,
 )
 
@@ -228,6 +230,35 @@ class BackendClient:
             raise BackendProtocolError(
                 "Backend threat report list failed validation."
             ) from exc
+
+    def list_shared_threat_reports(
+        self,
+        *,
+        after_received_at: datetime | None = None,
+        after_id: object | None = None,
+        limit: int = 100,
+    ) -> list[ThreatReportRecord]:
+        params: dict[str, object] = {"limit": limit}
+        if after_received_at is not None:
+            params["after_received_at"] = after_received_at.isoformat()
+        if after_id is not None:
+            params["after_id"] = str(after_id)
+        body = self._get_json("/api/v1/agent/threat-reports", params=params)
+        if not isinstance(body, list):
+            raise BackendProtocolError("Backend returned a non-list JSON response.")
+        try:
+            return [ThreatReportRecord.model_validate(item) for item in body]
+        except ValidationError as exc:
+            raise BackendProtocolError("Backend shared threat report list failed validation.") from exc
+
+    def get_node_public_identity(self, name: str) -> NodePublicIdentity:
+        body = self._get_json(f"/api/v1/agent/nodes/{name}/identity")
+        if not isinstance(body, dict):
+            raise BackendProtocolError("Backend returned a non-object JSON response.")
+        try:
+            return NodePublicIdentity.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError("Backend node identity response failed validation.") from exc
 
     def close(self) -> None:
         if self._owns_client:
