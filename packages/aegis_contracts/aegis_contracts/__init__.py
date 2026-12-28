@@ -9,8 +9,17 @@ from aegis_contracts.crypto import (
     serialize_private_key_pem,
 )
 from aegis_contracts.models import (
+    FLOW_SCHEMA_VERSION,
+    ML_ANOMALY_RULE_ID,
+    ML_FEATURE_NAMES,
     AgentRegisterRequest,
     AgentRegisterResponse,
+    DetectionEngine,
+    DetectionIngestResponse,
+    DetectionRecord,
+    DetectionReport,
+    DetectionSeverity,
+    FlowRecord,
     HealthResponse,
     HeartbeatRequest,
     HeartbeatResponse,
@@ -19,8 +28,17 @@ from aegis_contracts.models import (
 )
 
 __all__ = [
+    "FLOW_SCHEMA_VERSION",
+    "ML_ANOMALY_RULE_ID",
+    "ML_FEATURE_NAMES",
     "AgentRegisterRequest",
     "AgentRegisterResponse",
+    "DetectionEngine",
+    "DetectionIngestResponse",
+    "DetectionRecord",
+    "DetectionReport",
+    "DetectionSeverity",
+    "FlowRecord",
     "HealthResponse",
     "HeartbeatRequest",
     "HeartbeatResponse",

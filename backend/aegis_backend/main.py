@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from sqlalchemy.engine import make_url
 
 from aegis_backend import __version__
-from aegis_backend.api import routes_agent, routes_health
+from aegis_backend.api import routes_agent, routes_detections, routes_health
 from aegis_backend.config import Settings, get_settings
 from aegis_backend.db import create_db_engine, create_session_factory, init_db
 from aegis_backend.errors import register_exception_handlers
@@ -70,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(routes_health.router)
     app.include_router(routes_agent.router)
+    app.include_router(routes_detections.router)
     return app
 
 

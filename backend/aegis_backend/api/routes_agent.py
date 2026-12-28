@@ -1,13 +1,15 @@
-"""Agent-facing endpoints for M1: registration and heartbeats."""
+"""Agent-facing endpoints: registration, heartbeats and detection submission."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
 
 from aegis_backend.api.deps import get_app_settings, get_current_node, get_db
 from aegis_backend.config import Settings
+from aegis_backend.errors import APIError
 from aegis_backend.models import Node
+from aegis_backend.services.detections import detection_record, ingest_detection
 from aegis_backend.services.nodes import (
     policy_snapshot,
     register_node,
@@ -17,6 +19,8 @@ from aegis_backend.time_utils import utcnow
 from aegis_contracts import (
     AgentRegisterRequest,
     AgentRegisterResponse,
+    DetectionIngestResponse,
+    DetectionReport,
     HeartbeatRequest,
     HeartbeatResponse,
 )
@@ -71,4 +75,41 @@ def heartbeat(
         heartbeat_interval_seconds=settings.heartbeat_interval_seconds,
         offline_after_seconds=settings.offline_after_seconds,
         policy=policy_snapshot(node),
+    )
+
+
+@router.post(
+    "/detections",
+    response_model=DetectionIngestResponse,
+    status_code=201,
+    responses={200: {"description": "Idempotent replay of an existing detection"}},
+)
+def submit_detection(
+    payload: DetectionReport,
+    response: Response,
+    session: Session = Depends(get_db),
+    node: Node = Depends(get_current_node),
+) -> DetectionIngestResponse:
+    """Persist one detection under the authenticated node.
+
+    The node identity comes only from the bearer API key, never from the
+    request body. ML-only anomalies are accepted for storage/display but stay
+    marked ``informational`` with severity ``info``.
+    """
+
+    if node.public_key is None or node.registered_at is None:
+        raise APIError(
+            409,
+            "node_not_registered",
+            "Register the node's public key before submitting detections.",
+        )
+    row, created = ingest_detection(session, node, payload)
+    session.commit()
+    if created:
+        response.status_code = 201
+    else:
+        response.status_code = 200
+    return DetectionIngestResponse(
+        duplicate=not created,
+        detection=detection_record(row, node.name),
     )

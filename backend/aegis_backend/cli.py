@@ -4,6 +4,7 @@ Usage from the repository root:
     .\\.venv\\Scripts\\python.exe -m aegis_backend.cli init-db
     .\\.venv\\Scripts\\python.exe -m aegis_backend.cli seed-nodes
     .\\.venv\\Scripts\\python.exe -m aegis_backend.cli list-nodes
+    .\\.venv\\Scripts\\python.exe -m aegis_backend.cli list-detections
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session
 from aegis_backend.config import Settings, get_settings
 from aegis_backend.db import create_db_engine, create_session_factory, init_db
 from aegis_backend.models import Node
+from aegis_backend.services.detections import list_detections
 from aegis_backend.services.nodes import node_status, seed_demo_nodes
 
 
@@ -90,6 +92,38 @@ def _cmd_list_nodes(settings: Settings) -> int:
         engine.dispose()
 
 
+def _cmd_list_detections(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        records = list_detections(
+            session,
+            node_name=args.node,
+            engine=args.engine,
+            rule_id=args.rule,
+            limit=args.limit,
+        )
+        if not records:
+            print("No detections recorded.")
+            return 0
+        header = (
+            f"{'DETECTED AT (UTC)':<20} {'NODE':<9} {'ENGINE':<6} {'SEVERITY':<8} "
+            f"{'INFORMATIONAL':<13} {'RULE':<27} {'SOURCE':<16} DETECTION ID"
+        )
+        print(header)
+        print("-" * len(header))
+        for record in records:
+            detected = record.detected_at.isoformat(timespec="seconds")
+            print(
+                f"{detected:<20} {record.node_name:<9} {record.engine.value:<6} "
+                f"{record.severity.value:<8} {str(record.informational).lower():<13} "
+                f"{record.rule_id:<27} {record.source_ip:<16} {record.detection_id}"
+            )
+        return 0
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aegis-backend-cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -99,6 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Create demo nodes node-a/node-b/node-c and local seed files.",
     )
     subparsers.add_parser("list-nodes", help="Show nodes, policy summaries and liveness.")
+    detections_parser = subparsers.add_parser(
+        "list-detections", help="Show persisted rule detections and ML anomaly alerts."
+    )
+    detections_parser.add_argument("--node", help="Only show detections from this node name.")
+    detections_parser.add_argument("--engine", choices=["rule", "ml"], help="Filter by engine.")
+    detections_parser.add_argument("--rule", help="Filter by rule_id.")
+    detections_parser.add_argument("--limit", type=int, default=100, help="Maximum rows (1-500).")
     return parser
 
 
@@ -111,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_seed_nodes(settings)
     if args.command == "list-nodes":
         return _cmd_list_nodes(settings)
+    if args.command == "list-detections":
+        return _cmd_list_detections(settings, args)
     return 2
 
 

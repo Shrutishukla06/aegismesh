@@ -8,6 +8,8 @@ from pydantic import ValidationError
 from aegis_contracts import (
     AgentRegisterRequest,
     AgentRegisterResponse,
+    DetectionIngestResponse,
+    DetectionReport,
     HeartbeatRequest,
     HeartbeatResponse,
 )
@@ -130,6 +132,15 @@ class BackendClient:
             return HeartbeatResponse.model_validate(body)
         except ValidationError as exc:
             raise BackendProtocolError("Backend heartbeat response failed validation.") from exc
+
+    def submit_detection(self, payload: DetectionReport) -> DetectionIngestResponse:
+        body = self._post_json(
+            "/api/v1/agent/detections", payload.model_dump(mode="json")
+        )
+        try:
+            return DetectionIngestResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError("Backend detection response failed validation.") from exc
 
     def close(self) -> None:
         if self._owns_client:

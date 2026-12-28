@@ -12,7 +12,11 @@ from enum import Enum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+ML_ANOMALY_RULE_ID = "isolation_forest_anomaly"
+FLOW_SCHEMA_VERSION = 1
 
 
 class PolicyMode(str, Enum):
@@ -83,3 +87,140 @@ class HealthResponse(BaseModel):
     time: datetime
     database: Literal["ok", "error"]
     database_backend: str
+
+
+class FlowRecord(BaseModel):
+    """Normalized, payload-free description of one bidirectional network flow.
+
+    Forward is the direction of the first packet observed for the flow (the
+    initiator). Counts are aggregates over all packets in both directions.
+
+    TCP flag categories are deliberately non-overlapping:
+
+    - ``syn_count``: SYN set, ACK not set
+    - ``syn_ack_count``: SYN and ACK both set
+    - ``ack_count``: ACK set, SYN not set
+    - ``fin_count``/``rst_count``/``psh_count``/``urg_count``: flag set on any packet
+
+    ``packet_rate`` and ``byte_rate`` use ``max(duration_seconds, 1.0)`` as the
+    divisor so single-packet flows do not produce unbounded values.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    flow_id: str = Field(min_length=8, max_length=64)
+    source_ip: str = Field(min_length=1, max_length=64)
+    destination_ip: str = Field(min_length=1, max_length=64)
+    source_port: int = Field(ge=0, le=65535)
+    destination_port: int = Field(ge=0, le=65535)
+    protocol: Literal["tcp", "udp"]
+    start_time: datetime
+    end_time: datetime
+    duration_seconds: float = Field(ge=0)
+    packet_count: int = Field(ge=1)
+    forward_packet_count: int = Field(ge=0)
+    reverse_packet_count: int = Field(ge=0)
+    byte_count: int = Field(ge=1)
+    forward_byte_count: int = Field(ge=0)
+    reverse_byte_count: int = Field(ge=0)
+    syn_count: int = Field(ge=0)
+    syn_ack_count: int = Field(ge=0)
+    ack_count: int = Field(ge=0)
+    fin_count: int = Field(ge=0)
+    rst_count: int = Field(ge=0)
+    psh_count: int = Field(ge=0)
+    urg_count: int = Field(ge=0)
+    packet_rate: float = Field(ge=0)
+    byte_rate: float = Field(ge=0)
+
+
+# The single numeric feature vector definition used for ML training and
+# inference. Order matters: training and inference both call
+# ``flow_feature_vector`` which iterates this tuple in order.
+ML_FEATURE_NAMES: tuple[str, ...] = (
+    "duration_seconds",
+    "packet_count",
+    "forward_packet_count",
+    "reverse_packet_count",
+    "byte_count",
+    "forward_byte_count",
+    "reverse_byte_count",
+    "source_port",
+    "destination_port",
+    "syn_count",
+    "syn_ack_count",
+    "ack_count",
+    "fin_count",
+    "rst_count",
+    "psh_count",
+    "packet_rate",
+    "byte_rate",
+)
+
+
+class DetectionEngine(str, Enum):
+    RULE = "rule"
+    ML = "ml"
+
+
+class DetectionSeverity(str, Enum):
+    INFO = "info"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class DetectionReport(BaseModel):
+    """Detection submitted by an agent (or produced by an engine).
+
+    Rule-based detections are actionable detections. ML-only anomalies are
+    always ``engine=ml``, ``severity=info`` and ``informational=True`` so later
+    sharing/mitigation stages can exclude them from automatic action.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    detection_id: UUID
+    engine: DetectionEngine
+    rule_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    title: str = Field(min_length=1, max_length=200)
+    explanation: str = Field(min_length=1, max_length=2000)
+    severity: DetectionSeverity
+    informational: bool
+    source_ip: str = Field(min_length=1, max_length=64)
+    destination_ip: str = Field(min_length=1, max_length=64)
+    detected_at: datetime
+    evidence: list[FlowRecord] = Field(min_length=1, max_length=50)
+    details: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_engine_disposition(self) -> DetectionReport:
+        if self.engine == DetectionEngine.ML:
+            if self.rule_id != ML_ANOMALY_RULE_ID:
+                raise ValueError(f"ML detections must use rule_id '{ML_ANOMALY_RULE_ID}'")
+            if self.severity != DetectionSeverity.INFO:
+                raise ValueError("ML-only anomalies must have severity 'info'")
+            if not self.informational:
+                raise ValueError("ML-only anomalies must be marked informational")
+        else:
+            if self.severity == DetectionSeverity.INFO:
+                raise ValueError("Rule detections cannot use severity 'info'")
+            if self.informational:
+                raise ValueError("Rule detections cannot be marked informational")
+        return self
+
+
+class DetectionRecord(DetectionReport):
+    """A persisted detection together with its originating node."""
+
+    node_id: UUID
+    node_name: str
+    received_at: datetime
+
+
+class DetectionIngestResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    duplicate: bool
+    detection: DetectionRecord

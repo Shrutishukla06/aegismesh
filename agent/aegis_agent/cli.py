@@ -10,7 +10,12 @@ import sys
 import threading
 from pathlib import Path
 
-from aegis_agent.client import BackendClient, TransientBackendError
+from aegis_agent.client import (
+    BackendClient,
+    BackendHTTPError,
+    BackendProtocolError,
+    TransientBackendError,
+)
 from aegis_agent.identity import (
     IdentityError,
     identity_path,
@@ -117,6 +122,177 @@ def _cmd_run(args: argparse.Namespace) -> int:
         state.close()
 
 
+def _ensure_registered_for_replay(
+    *, identity, id_path: Path, state_root: Path, timeout: float
+) -> None:
+    """Register the local identity once if it has never registered."""
+
+    if identity.registered:
+        return
+    state = LocalState(_state_database_path(state_root, identity.name))
+    client = BackendClient(identity.backend_url, identity.api_key, timeout=timeout)
+    runtime = AgentRuntime(
+        identity=identity,
+        identity_path=id_path,
+        state=state,
+        client=client,
+    )
+    try:
+        runtime.step()
+    finally:
+        client.close()
+        state.close()
+
+
+def _print_replay_summary(result, node_name: str) -> None:
+    analysis = result.analysis
+    stats = analysis.stats
+    print(f"PCAP: {analysis.pcap_path}")
+    print(
+        "Packets: "
+        f"total={stats.total_packets} ip={stats.ip_packets} tcp={stats.tcp_packets} "
+        f"udp={stats.udp_packets} non_ip={stats.non_ip_packets} "
+        f"unsupported={stats.unsupported_packets} malformed={stats.malformed_packets}"
+    )
+    print(
+        f"Flows: {len(analysis.flows)} | "
+        f"rule detections: {len(analysis.rule_detections)} | "
+        f"ML anomaly alerts: {len(analysis.ml_detections)}"
+    )
+
+    def show_group(label: str, detections) -> None:
+        if not detections:
+            print(f"\n{label}: none")
+            return
+        print(f"\n{label}: {len(detections)}")
+        for detection in detections:
+            print(
+                f"  - rule_id={detection.rule_id} engine={detection.engine.value} "
+                f"severity={detection.severity.value} informational={detection.informational} "
+                f"source={detection.source_ip} destination={detection.destination_ip}"
+            )
+            print(f"    id={detection.detection_id}")
+            print(f"    {detection.title}: {detection.explanation}")
+
+    show_group("RULE DETECTIONS", analysis.rule_detections)
+    show_group("ML ANOMALY ALERTS (informational only)", analysis.ml_detections)
+    print(
+        f"\nSubmitted under {node_name}: {len(result.accepted)} accepted "
+        f"({result.duplicates} duplicate replay(s))"
+    )
+
+
+def _cmd_train_ml(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
+    from aegis_agent.ml import ModelError, train_isolation_forest
+    from aegis_agent.pcap import PcapError
+
+    try:
+        result = train_isolation_forest(
+            Path(args.benign_pcap),
+            Path(args.model_path),
+            n_estimators=args.n_estimators,
+            contamination=args.contamination,
+            random_state=args.random_state,
+        )
+    except (PcapError, ModelError) as exc:
+        logger.error("ML training failed: %s", exc)
+        return 2
+
+    metadata = result.metadata
+    print("Trained informational Isolation Forest anomaly detector.")
+    print(f"  training capture : {metadata.training_source}")
+    print(f"  training flows   : {metadata.training_flow_count}")
+    print(f"  feature schema   : v{metadata.feature_schema_version} ({len(metadata.feature_names)} features)")
+    print(f"  pipeline         : {' -> '.join(metadata.pipeline_steps)}")
+    print(
+        f"  hyperparameters  : n_estimators={metadata.n_estimators} "
+        f"contamination={metadata.contamination} random_state={metadata.random_state}"
+    )
+    print(
+        f"  training anomalies at threshold {metadata.decision_threshold}: "
+        f"{metadata.training_anomaly_count} ({metadata.training_anomaly_rate:.2%})"
+    )
+    print(f"  model            : {result.model_path}")
+    print(f"  metadata         : {result.metadata_path}")
+    print("Note: trained on clearly documented SYNTHETIC benign traffic; not real-world validation.")
+    return 0
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    # Imports are local so plain 'run'/'show' do not load the Scapy stack.
+    from aegis_agent.pcap import PcapError
+    from aegis_agent.replay import replay_pcap
+
+    configure_logging(args.log_level)
+    state_root = Path(args.state_root)
+
+    anomaly_detector = None
+    if not args.skip_ml:
+        from aegis_agent.ml import ModelError, load_anomaly_detector
+
+        try:
+            anomaly_detector = load_anomaly_detector(Path(args.model_path))
+        except ModelError as exc:
+            logger.error(
+                "ML model unavailable: %s Run 'aegis_agent train-ml' first or pass --skip-ml.",
+                exc,
+            )
+            return 2
+
+    try:
+        validate_agent_name(args.name)
+        identity, id_path, _created = resolve_identity(
+            state_root,
+            args.name,
+            seed_file=Path(args.seed_file) if args.seed_file else None,
+            backend_url=args.backend_url,
+        )
+        _ensure_registered_for_replay(
+            identity=identity,
+            id_path=id_path,
+            state_root=state_root,
+            timeout=args.timeout,
+        )
+    except IdentityError as exc:
+        logger.error("identity error: %s", exc)
+        return 2
+    except TransientBackendError as exc:
+        logger.error("backend unavailable during registration: %s", exc)
+        return 2
+    except AgentFatalError as exc:
+        logger.error("agent error: %s", exc)
+        return 1
+
+    client = BackendClient(identity.backend_url, identity.api_key, timeout=args.timeout)
+    try:
+        result = replay_pcap(
+            client, Path(args.pcap), anomaly_detector=anomaly_detector
+        )
+    except PcapError as exc:
+        logger.error("PCAP error: %s", exc)
+        return 2
+    except TransientBackendError as exc:
+        logger.error("backend unavailable: %s", exc)
+        return 2
+    except BackendHTTPError as exc:
+        logger.error(
+            "backend rejected detection submission: HTTP %s %s (%s)",
+            exc.status_code,
+            exc.code,
+            exc.message,
+        )
+        return 1
+    except BackendProtocolError as exc:
+        logger.error("backend protocol error: %s", exc)
+        return 1
+    finally:
+        client.close()
+
+    _print_replay_summary(result, identity.name)
+    return 0
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     state_root = Path(args.state_root)
     path = identity_path(state_root, args.name)
@@ -190,6 +366,67 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
     )
     run_parser.set_defaults(handler=_cmd_run)
+
+    replay_parser = subparsers.add_parser(
+        "replay",
+        help="Replay an offline PCAP/PCAPNG, extract flows, detect and submit detections.",
+    )
+    replay_parser.add_argument("--name", required=True, help="Agent/node name, e.g. node-a")
+    replay_parser.add_argument("--pcap", required=True, help="PCAP or PCAPNG file to replay")
+    replay_parser.add_argument(
+        "--seed-file",
+        help="Seed file for a first-time identity (not needed after 'run' has registered).",
+    )
+    replay_parser.add_argument(
+        "--state-root",
+        default="runtime/agents",
+        help="Directory holding each agent's private local state (default: runtime/agents).",
+    )
+    replay_parser.add_argument(
+        "--backend-url",
+        help="Override the backend URL from the seed file (first run only).",
+    )
+    replay_parser.add_argument("--timeout", type=_positive_float, default=5.0, help="HTTP timeout (seconds).")
+    replay_parser.add_argument(
+        "--model-path",
+        default="runtime/models/isolation_forest.joblib",
+        help="Persisted Isolation Forest model to use for informational anomaly scoring.",
+    )
+    replay_parser.add_argument(
+        "--skip-ml",
+        action="store_true",
+        help="Run rule-based detection only and do not load or run the ML model.",
+    )
+    replay_parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    replay_parser.set_defaults(handler=_cmd_replay)
+
+    train_parser = subparsers.add_parser(
+        "train-ml",
+        help="Train and locally persist the informational Isolation Forest model on benign PCAP flows.",
+    )
+    train_parser.add_argument(
+        "--benign-pcap",
+        default="samples/pcap/benign-baseline.pcap",
+        help="Benign PCAP used to extract training flows.",
+    )
+    train_parser.add_argument(
+        "--model-path",
+        default="runtime/models/isolation_forest.joblib",
+        help="Where to write the joblib model and its metadata JSON sidecar.",
+    )
+    train_parser.add_argument("--n-estimators", type=int, default=100)
+    train_parser.add_argument("--contamination", type=_positive_float, default=0.05)
+    train_parser.add_argument("--random-state", type=int, default=42)
+    train_parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    train_parser.set_defaults(handler=_cmd_train_ml)
 
     show_parser = subparsers.add_parser(
         "show",
