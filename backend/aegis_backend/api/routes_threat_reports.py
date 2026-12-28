@@ -78,6 +78,8 @@ def fetch_shared_reports(
         after_id=after_id,
         limit=limit,
     )
+
+
 @router.get("", response_model=list[ThreatReportRecord])
 def read_threat_reports(
     node: str | None = Query(default=None, max_length=64, description="Filter by node name"),

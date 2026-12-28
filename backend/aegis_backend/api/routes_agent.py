@@ -86,6 +86,12 @@ def read_node_public_identity(
     session: Session = Depends(get_db),
     _node: Node = Depends(get_current_node),
 ) -> NodePublicIdentity:
+    """Return a node's public signing identity for independent verification.
+
+    Only public directory fields are exposed; API key material and private
+    keys never leave the backend or agent respectively.
+    """
+
     node = get_node_public_identity(session, name)
     return NodePublicIdentity(
         node_id=node.id,
@@ -94,6 +100,8 @@ def read_node_public_identity(
         key_fingerprint=node.key_fingerprint,
         registered=node.registered_at is not None and node.public_key is not None,
     )
+
+
 @router.post(
     "/detections",
     response_model=DetectionIngestResponse,
