@@ -1,16 +1,17 @@
-"""Ed25519 identity helpers.
+"""Ed25519 identity, signing and verification helpers.
 
 M1 uses these functions to create a node key pair, register its public half and
-compute a stable SHA-256 fingerprint. Report signing will reuse the same keys
-in M2.
+compute a stable SHA-256 fingerprint. M4 reuses the same registered keys to
+sign and verify canonical threat-report payloads.
 """
 
 from __future__ import annotations
 
 import base64
-import hashlib
 import binascii
+import hashlib
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -64,3 +65,30 @@ def load_private_key_pem(data: bytes) -> Ed25519PrivateKey:
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("private key is not an Ed25519 key")
     return key
+
+
+def sign_bytes(private_key: Ed25519PrivateKey, message: bytes) -> str:
+    """Sign raw message bytes and return a base64 Ed25519 signature."""
+
+    return base64.b64encode(private_key.sign(message)).decode("ascii")
+
+
+def verify_bytes(public_key: Ed25519PublicKey, message: bytes, signature: str) -> bool:
+    """Verify a base64 Ed25519 signature over raw bytes.
+
+    Malformed encodings, wrong lengths and invalid signatures all return False.
+    """
+
+    if not isinstance(signature, str):
+        return False
+    try:
+        raw = base64.b64decode(signature.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return False
+    if len(raw) != 64:
+        return False
+    try:
+        public_key.verify(raw, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True

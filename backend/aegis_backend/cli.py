@@ -1,16 +1,18 @@
-"""Small operator CLI for local setup and M1 verification.
+"""Small operator CLI for local setup, inspection and verification.
 
 Usage from the repository root:
     .\\.venv\\Scripts\\python.exe -m aegis_backend.cli init-db
     .\\.venv\\Scripts\\python.exe -m aegis_backend.cli seed-nodes
     .\\.venv\\Scripts\\python.exe -m aegis_backend.cli list-nodes
     .\\.venv\\Scripts\\python.exe -m aegis_backend.cli list-detections
+    .\\.venv\\Scripts\\python.exe -m aegis_backend.cli list-reports
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
@@ -21,6 +23,7 @@ from aegis_backend.db import create_db_engine, create_session_factory, init_db
 from aegis_backend.models import Node
 from aegis_backend.services.detections import list_detections
 from aegis_backend.services.nodes import node_status, seed_demo_nodes
+from aegis_backend.services.threat_reports import list_threat_reports
 
 
 def _open_session(settings: Settings) -> tuple[Engine, Session]:
@@ -124,6 +127,46 @@ def _cmd_list_detections(settings: Settings, args: argparse.Namespace) -> int:
         engine.dispose()
 
 
+def _cmd_list_reports(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        detection_id: UUID | None = None
+        if args.detection_id:
+            try:
+                detection_id = UUID(args.detection_id)
+            except ValueError:
+                print(f"Invalid --detection-id UUID: {args.detection_id}", file=sys.stderr)
+                return 2
+        records = list_threat_reports(
+            session,
+            node_name=args.node,
+            detection_id=detection_id,
+            threat_indicator=args.indicator,
+            limit=args.limit,
+        )
+        if not records:
+            print("No threat reports recorded.")
+            return 0
+        header = (
+            f"{'RECEIVED AT (UTC)':<20} {'NODE':<9} {'SEVERITY':<8} {'RULE':<24} "
+            f"{'INDICATOR':<16} {'PAYLOAD SHA256':<16} {'REPORT ID':<36} DETECTION ID"
+        )
+        print(header)
+        print("-" * len(header))
+        for record in records:
+            received = record.received_at.isoformat(timespec="seconds").replace("+00:00", "Z")
+            print(
+                f"{received:<20} {record.origin_node_name:<9} "
+                f"{record.severity.value:<8} {record.rule_id:<24} "
+                f"{record.threat_indicator:<16} {record.payload_sha256[:16]:<16} "
+                f"{record.report_id!s:<36} {record.detection_id}"
+            )
+        return 0
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aegis-backend-cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -140,6 +183,17 @@ def build_parser() -> argparse.ArgumentParser:
     detections_parser.add_argument("--engine", choices=["rule", "ml"], help="Filter by engine.")
     detections_parser.add_argument("--rule", help="Filter by rule_id.")
     detections_parser.add_argument("--limit", type=int, default=100, help="Maximum rows (1-500).")
+    reports_parser = subparsers.add_parser(
+        "list-reports", help="Show verified signed threat reports."
+    )
+    reports_parser.add_argument("--node", help="Only show reports originating from this node name.")
+    reports_parser.add_argument(
+        "--detection-id", help="Only show the report for this detection UUID."
+    )
+    reports_parser.add_argument(
+        "--indicator", help="Only show reports for this threat indicator IP."
+    )
+    reports_parser.add_argument("--limit", type=int, default=100, help="Maximum rows (1-500).")
     return parser
 
 
@@ -154,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_list_nodes(settings)
     if args.command == "list-detections":
         return _cmd_list_detections(settings, args)
+    if args.command == "list-reports":
+        return _cmd_list_reports(settings, args)
     return 2
 
 

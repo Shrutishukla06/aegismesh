@@ -6,7 +6,7 @@ Servers B and C verify it and decide independently whether to simulate a
 block.** This repository is a hackathon build of that idea; it is not a
 production security product.
 
-## Current status: Phase 1, M0 + M1 + M2 + M3 complete
+## Current status: Phase 2 M4 complete (M0-M3 complete; M5+ not started)
 
 Implemented and verified:
 
@@ -26,10 +26,17 @@ Implemented and verified:
   documented synthetic benign traffic, persisted locally with metadata, and
   integrated into replay as clearly separated `engine=ml` alerts that can never
   be treated as actionable rule detections.
+- **M4 signed threat reports and verification:** versioned threat report
+  contract, deterministic canonical JSON, SHA-256 payload hashing, Ed25519
+  signing with the agent's local identity, authenticated backend ingestion with
+  full cryptographic and ownership verification, persistent `threat_reports`
+  table, audit events, read endpoints/CLI, and agent `report` CLI. Only
+  actionable rule detections can be reported; ML and informational findings are
+  excluded in the contract, agent and backend.
 
-Not started yet (Phase 2): signed threat reports, intelligence sharing between
-nodes, simulated mitigation/blocking, approvals, kill switch, dashboard and
-frontend. No firewall is modified anywhere.
+Not started yet (Phase 2): threat intelligence distribution between nodes (M5),
+simulated mitigation/blocking, approvals, kill switch, dashboard and frontend.
+No firewall is modified anywhere.
 
 ## How the pieces fit together
 
@@ -41,23 +48,26 @@ frontend. No firewall is modified anywhere.
   +---------+---------+     +---------+---------+     +---------+---------+
             |                         |                         |
             |  HTTP/JSON + Bearer API key (loopback dev)       |
-            |  register, heartbeat, submit detections          |
+            |  register, heartbeat, detections, signed reports |
             +-------------------------+-------------------------+
                                       v
-                         +--------------------------+
-                         | FastAPI backend          |
-                         | /api/v1/agent/register   |
-                         | /api/v1/agent/heartbeat  |
-                         | /api/v1/agent/detections |
-                         | /api/v1/detections       |
-                         | /health                  |
-                         +------------+-------------+
-                                      | SQLAlchemy
-                                      v
-                         +--------------------------+
-                         | SQLite runtime/aegis.db  |
-                         | nodes, events, detections|
-                         +--------------------------+
+                         +----------------------------------+
+                         | FastAPI backend                  |
+                         | /api/v1/agent/register           |
+                         | /api/v1/agent/heartbeat          |
+                         | /api/v1/agent/detections         |
+                         | /api/v1/agent/threat-reports     |
+                         | /api/v1/detections               |
+                         | /api/v1/threat-reports           |
+                         | /health                          |
+                         +----------------+-----------------+
+                                          | SQLAlchemy
+                                          v
+                         +----------------------------------+
+                         | SQLite runtime/aegis.db          |
+                         | nodes, events, detections,       |
+                         | threat_reports                   |
+                         +----------------------------------+
 ```
 
 Agents only make outbound HTTP requests. They do not open listening ports,
@@ -103,13 +113,14 @@ AegisMesh-Prototype/
 |-- agent/
 |   |-- pyproject.toml
 |   |-- aegis_agent/
-|   |   |-- cli.py              # run, replay, train-ml, show commands
-|   |   |-- client.py           # authenticated HTTP client, submit_detection
+|   |   |-- cli.py              # run, replay, train-ml, report, show commands
+|   |   |-- client.py           # authenticated HTTP client (detections, reports)
 |   |   |-- pcap.py             # offline PCAP/PCAPNG loader, PcapError, stats
 |   |   |-- flows.py            # bidirectional flow extraction + timeouts
 |   |   |-- rules.py            # four explainable rule detectors
 |   |   |-- ml.py               # Isolation Forest training, metadata, inference
 |   |   |-- replay.py           # analyze PCAP -> rules + ML -> submit
+|   |   |-- reports.py          # build, hash, sign and reuse threat reports
 |   |   |-- identity.py         # seed loading, key generation, atomic storage
 |   |   |-- local_state.py      # SQLite key/value state cache
 |   |   |-- logging_config.py   # UTC logging without credentials
@@ -122,20 +133,24 @@ AegisMesh-Prototype/
 |   |   |   |-- deps.py         # settings, DB session, node authentication
 |   |   |   |-- routes_agent.py # register, heartbeat, detection ingestion
 |   |   |   |-- routes_detections.py # GET /api/v1/detections...
+|   |   |   |-- routes_threat_reports.py # signed submission + report reads
 |   |   |   `-- routes_health.py
 |   |   |-- services/
 |   |   |   |-- audit.py        # append-only event rows
 |   |   |   |-- detections.py   # idempotent ingest, conflict checks, reads
+|   |   |   |-- threat_reports.py # verify, deduplicate, persist, read reports
 |   |   |   `-- nodes.py        # policies, registration, heartbeat, seeding
-|   |   |-- cli.py              # init-db, seed-nodes, list-nodes, list-detections
-|   |   |-- models.py           # Node, Event, Detection
+|   |   |-- cli.py              # init-db, seed-nodes, list-nodes, list-detections, list-reports
+|   |   |-- models.py           # Node, Event, Detection, ThreatReport
 |   |   `-- ...
 |   `-- tests/
 |-- packages/
 |   `-- aegis_contracts/
 |       |-- aegis_contracts/
-|       |   |-- crypto.py       # Ed25519 key helpers and fingerprints
-|       |   `-- models.py       # FlowRecord, DetectionReport, ML feature schema
+|       |   |-- canonical.py    # deterministic canonical JSON (stdlib only)
+|       |   |-- crypto.py       # Ed25519 key, signing and verification helpers
+|       |   |-- threat_reports.py # shared hash/sign/verify for report payloads
+|       |   `-- models.py       # FlowRecord, DetectionReport, ThreatReport contracts
 |       `-- tests/
 |-- samples/pcap/               # deterministic SYNTHETIC demo captures
 |-- scripts/
@@ -303,6 +318,52 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/detections/<detection_id>" | For
 `rule_id` and `limit` (default 100, max 500). Detections are returned newest
 first.
 
+### Create, sign and inspect threat reports (M4)
+
+With the backend running and a node identity already registered (any of the
+three agents; the agent loop does not need to be running):
+
+```powershell
+# Sign and submit every not-yet-reported actionable rule detection for node-a.
+# ML anomalies and informational findings are skipped.
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-a
+
+# Or target one specific persisted detection owned by node-a.
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-a --detection-id <detection_id>
+
+# Resubmitting an already-reported detection with --detection-id reuses the
+# exact stored signed report and returns an idempotent duplicate.
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-a --detection-id <detection_id>
+```
+
+`report` accepts only a detection ID that the backend returns for this node,
+builds the report from the persisted detection, canonicalizes the unsigned
+payload, computes its SHA-256, signs it with the local Ed25519 private key, and
+submits it. There is no CLI option to sign arbitrary fields. A signed report is
+cached in the agent's `state.sqlite3` per detection so retries send identical
+bytes. The command prints the report ID, detection ID, rule, severity,
+indicator, payload hash and signature; it never prints the private key or API
+key.
+
+Inspect stored reports:
+
+```powershell
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-reports
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-reports --node node-a --indicator 203.0.113.50
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-reports --detection-id <detection_id>
+
+# HTTP read API (unauthenticated in this local prototype)
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/threat-reports | Format-List
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/threat-reports?node=node-a&limit=10" | Format-Table
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/threat-reports?detection_id=<detection_id>" | Format-List
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/threat-reports/<report_id>" | Format-List
+```
+
+`GET /api/v1/threat-reports` supports `node` (node name; the originating
+node's stored name), `detection_id`, `threat_indicator` (an IP address,
+canonicalized for IPv6) and `limit` (default 100, max 500). Reports are
+returned newest first.
+
 ### Evaluate rule and ML behaviour on the synthetic samples
 
 ```powershell
@@ -442,14 +503,115 @@ The `Detection` table uses the agent-generated detection ID as UUID primary
 key, a foreign key to `nodes.id`, and stores `detected_at` (agent time) and
 `received_at` (backend time).
 
+## Signed threat report contract and verification (M4)
+
+### Report payload
+
+`ThreatReportPayload` in `aegis_contracts` is the versioned unsigned payload.
+Every field is required, unknown fields are rejected (`extra="forbid"`), and
+`schema_version` is currently `1` (`THREAT_REPORT_SCHEMA_VERSION`).
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | Contract version (`1`) |
+| `report_id` | Agent-generated UUID, unique per report |
+| `detection_id` | Original persisted rule detection UUID |
+| `origin_node_id` | Originating node UUID, derived from local identity |
+| `origin_node_name` | Originating node name, derived from local identity |
+| `engine` | Always `rule`; ML findings are not reportable |
+| `threat_indicator` | Canonical source IP (IPv4 or IPv6) for the detection |
+| `rule_id` | Rule that produced the detection (never `isolation_forest_anomaly`) |
+| `title`, `explanation` | Detection text copied from the persisted detection |
+| `severity` | `low`, `medium`, `high` or `critical`; `info` is rejected |
+| `detected_at` | Original detection timestamp (UTC) |
+| `evidence` | Non-empty bounded list of payload-free `FlowRecord` evidence |
+| `report_created_at` | Agent signing/creation timestamp (UTC) |
+
+`SignedThreatReport` adds `payload_sha256` (64 lowercase hex characters) and
+`signature` (base64 Ed25519 signature). `ThreatReportRecord` adds
+`received_at` (backend timestamp) for API reads.
+
+No packet payload bytes, private keys, API keys, credentials or informational
+flags exist in the contract. Flow evidence is metadata only (addresses, ports,
+counts, flags, timing), capped at 50 flow records.
+
+### Canonical serialization, hash and signature
+
+`aegis_contracts.canonical` implements canonical JSON with the standard library
+only (no new dependency):
+
+- object keys sorted lexicographically, no insignificant whitespace, UTF-8 with
+  non-ASCII emitted directly (`ensure_ascii=False`), `allow_nan=False`;
+- UUIDs as lowercase strings, enums as values, Pydantic models dumped in Python
+  mode before normalization;
+- datetimes normalized to UTC and formatted with a trailing `Z`; naive
+  datetimes are treated as UTC; microseconds are included only when non-zero;
+- unsupported types, non-string keys and NaN/infinite floats are rejected.
+
+The agent computes `canonical_json_bytes(unsigned_payload)`, hashes those bytes
+with SHA-256 for `payload_sha256`, and signs the same canonical bytes with its
+Ed25519 private key loaded from `runtime/agents/<name>/identity.json`. The
+backend reconstructs the canonical bytes from the validated report fields,
+recomputes SHA-256, compares hashes in constant time, and verifies the Ed25519
+signature against the public key registered for the authenticated node. The
+private key never leaves the agent.
+
+### Submission API
+
+`POST /api/v1/agent/threat-reports` (requires `Authorization: Bearer <api_key>`)
+
+Request body: one `SignedThreatReport` JSON object (all payload fields plus
+`payload_sha256` and `signature`; no extra fields).
+
+Response body: `{"duplicate": bool, "report": ThreatReportRecord}`.
+
+Verification order and outcomes:
+
+| Condition | HTTP status | Error code |
+|---|---|---|
+| Missing, unknown or malformed bearer API key | `401` | `invalid_api_key` |
+| Node revoked | `403` | `node_revoked` |
+| Node has no registered public key | `409` | `node_not_registered` |
+| `origin_node_id` / `origin_node_name` differs from authenticated node | `403` | `origin_node_mismatch` |
+| Schema, required field, extra field, ML/info payload or malformed contract | `422` | `validation_error` |
+| Recomputed canonical SHA-256 differs from `payload_sha256` | `422` | `payload_hash_mismatch` |
+| Ed25519 signature does not verify with the node's registered public key | `422` | `invalid_signature` |
+| `report_id` exists with different node, detection, hash or signature | `409` | `threat_report_id_conflict` |
+| Exact retry of an already stored report by the same node | `200` | `duplicate: true` (no new row/event) |
+| Referenced detection does not exist | `404` | `detection_not_found` |
+| Referenced detection belongs to another node | `403` | `detection_ownership_mismatch` |
+| Detection is ML, informational, or has `severity=info` | `422` | `detection_not_actionable` |
+| Report fields do not match the persisted detection | `422` | `report_detection_mismatch` (with mismatched field names) |
+| This detection already has a different report | `409` | `detection_already_reported` (with existing `report_id`) |
+| First valid submission | `201` | `duplicate: false` |
+
+Every newly stored report writes one append-only `threat_report.recorded`
+audit event (actor = node, entity = report) containing the node name, key
+fingerprint, detection ID, schema version, rule, severity, indicator, payload
+hash and evidence count — never report secrets or private keys.
+
+### Report read API
+
+- `GET /api/v1/threat-reports?node=&detection_id=&threat_indicator=&limit=` —
+  list verified reports, newest first. All filters are optional; `limit`
+  defaults to 100 (max 500).
+- `GET /api/v1/threat-reports/{report_id}` — one report, or `404
+  threat_report_not_found`.
+
+The `ThreatReport` table uses the agent-generated `report_id` as UUID primary
+key, a unique foreign key to `detections.id`, a foreign key to `nodes.id`, and
+stores the payload fields, evidence JSON, `payload_sha256`, `signature`,
+`report_created_at` and `received_at`.
+
 ## Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Current result: **84 passed** (contracts 16, backend 23, agent 45; the
-pre-M2/M3 baseline was 45 tests across all suites). New coverage includes:
+Current result: **119 passed** (contracts 41, backend 31, agent 47; the
+pre-M2/M3 baseline was 45 tests and the pre-M4 baseline was 84 tests). Coverage
+includes:
 
 - Detection contracts: ML/rule disposition validation, ML feature schema,
   forbidden confidence field.
@@ -469,13 +631,43 @@ pre-M2/M3 baseline was 45 tests across all suites). New coverage includes:
 - ML: persist/reload in a fresh object, exact training/inference feature and
   preprocessing consistency, guardrail fields, missing/tampered model and
   metadata rejection, sanity check on synthetic attack/holdout captures.
+- M4 contracts (25 tests): canonical JSON ordering/UTF-8/float rejection and
+  timestamp normalization, equivalent-offset payloads yielding identical
+  canonical bytes and hashes, deterministic Ed25519 signing/hash/signature
+  verification, tampered payload and rehashed-bad-signature detection,
+  IPv6 indicator canonicalization, no secret fields, and validation rejection
+  for wrong schema version, ML engine, ML rule ID, `info` severity, bad
+  indicators, empty evidence/explanation, extra fields/payloads and malformed
+  hashes/signatures.
+- M4 backend (8 tests): valid report acceptance/read/audit and private-key
+  absence from responses, logs and SQLite bytes; wrong/malformed signatures;
+  tampered payloads, hash mismatch and rehashed-old-signature rejection;
+  origin mismatch, cross-node report copying, cross-node detection references
+  and missing detections; ML and informational rule rejection; idempotent
+  retries; repeated detection reporting and report-ID conflicts; missing,
+  unknown, unregistered and revoked credentials/nodes; validation errors not
+  leaking keys.
+- M4 agent (2 tests): actionable rule selection, ML and informational
+  exclusion, refusal to sign other nodes' or unowned detections, canonical
+  hash/signature verification against the local identity, byte-identical
+  retries, backend idempotency, private/API key absent from wire data, and
+  refusal to silently replace a corrupted local signed report.
 
-Live three-process verification was also run with real Uvicorn and three agent
-processes: all four rules produced detections owned by the expected nodes, the
-detection API and database matched exactly, every row had a `detection.recorded`
-event and zero rows were orphaned, `engine=rule` and `engine=ml` filters
-returned the expected disjoint sets, benign holdout produced zero rule
-detections, and `--skip-ml` produced zero ML alerts.
+Live three-process M3 verification was also run with real Uvicorn and three
+agent processes: all four rules produced detections owned by the expected
+nodes, every row had a `detection.recorded` event, `engine=rule`/`engine=ml`
+filters returned disjoint sets and `--skip-ml` produced zero ML alerts.
+
+Live M4 verification (`runtime/verify_m4.ps1` against the real backend and the
+existing `node-a`/`node-b`/`node-c` identities) passed: Node A signed and
+submitted a `port_scan` report (HTTP 201), the backend stored it with an audit
+event, the stored hash and signature verified against Node A's registered
+public key, Node B could not submit either Node A's report or a Node-B-signed
+report claiming Node A, Node B and Node C could not reference Node A's
+detection, tampered/rehashed/wrong-signature reports were rejected with `422`,
+an ML detection was rejected by both the agent CLI and backend, exact API and
+CLI retries returned idempotent success without new rows/events, and private
+keys/API keys did not appear in responses, logs or SQLite bytes.
 
 ## Why it is built this way
 
@@ -490,10 +682,10 @@ detections, and `--skip-ml` produced zero ML alerts.
   hash, so the raw key exists only in seed/identity files. Fast hashing is
   appropriate for high-entropy tokens; Argon2 is deferred for passwords.
 - **Why registration is a separate step.** The API key proves which node is
-  calling; the Ed25519 key pair is that node's signing identity for later threat
-  reports. The private key is generated locally and never sent. Registration
-  binds the public key once. Replaying the same key is idempotent; a different
-  key for the same node returns `409 public_key_mismatch`.
+  calling; the Ed25519 key pair is that node's signing identity for signed
+  threat reports. The private key is generated locally and never sent.
+  Registration binds the public key once. Replaying the same key is idempotent;
+  a different key for the same node returns `409 public_key_mismatch`.
 - **Heartbeats, not a scheduler.** `last_heartbeat_at` is stored on each
   heartbeat and online/offline status is calculated when read against
   `AEGIS_OFFLINE_AFTER_SECONDS`. There is no background job to maintain.
@@ -505,14 +697,35 @@ detections, and `--skip-ml` produced zero ML alerts.
   and retries the heartbeat once.
 - **Two local files with different jobs.** `identity.json` is the durable
   identity and credential bundle (atomic replace, best-effort `0600`).
-  `state.sqlite3` is a small local key/value database caching the latest signed
-  policy snapshot and heartbeat counters; it is the place later milestones can
-  grow an outbox and processed-ID set.
+  `state.sqlite3` is a small local key/value database caching the latest policy
+  snapshot, heartbeat counters and signed threat reports per detection; it is
+  the place later milestones can grow an outbox and processed-ID set.
 - **Agent-generated detection IDs.** The agent owns the ID, which makes replay
   retries idempotent and lets the backend reject one node re-using another
   node's ID. The backend still owns `node_id` attribution, `received_at` and
   storage, so a compromised agent cannot file detections against another node
   or hide its own ownership.
+- **Canonical JSON without a new dependency.** No canonicalization helper or
+  library existed in M0-M3. `aegis_contracts.canonical` defines a small,
+  deterministic profile over Python's standard `json` module and is shared by
+  agent and backend, so both sides hash and verify exactly the same bytes. It
+  is not claimed to be RFC 8785; changing the rules requires bumping
+  `THREAT_REPORT_SCHEMA_VERSION`.
+- **Sign what the backend can independently verify.** A report signs only its
+  unsigned payload; `payload_sha256` and `signature` are excluded from the
+  canonical bytes. The backend does not trust body-supplied ownership: it
+  resolves the node from the bearer key, verifies origin, canonical hash and
+  signature against that node's registered key, then checks that the referenced
+  detection exists, is owned by the node, is actionable and matches the report
+  fields. This prevents fabricated, tampered, replayed-by-another-node and
+  ML/informational reports from being stored.
+- **Idempotency at two layers.** The agent caches its signed report per
+  detection in local state and reuses the exact bytes on retries; the backend
+  keys reports by agent-generated `report_id` plus a unique `detection_id`, so
+  an exact retry returns `200 duplicate=true` while a conflicting reuse or a
+  second report for the same detection returns an explicit `409`. Signing
+  only happens for backend-persisted, node-owned, actionable rule detections
+  selected by ID, so the CLI cannot be used to sign arbitrary input.
 
 ## Security notes and known limitations
 
@@ -524,15 +737,47 @@ detections, and `--skip-ml` produced zero ML alerts.
 - There is no admin login, user table or revocation API yet. `Node.revoked_at`
   exists and the backend rejects revoked nodes, but changing it currently needs
   direct database access.
-- Policies are seeded fields and are delivered in the heartbeat response, but
-  they are not yet Ed25519-signed. Report signing, policy signing and command
-  signing come with Phase 2.
+- Threat reports are now Ed25519-signed (M4). Policies are still seeded fields
+  delivered in the heartbeat response and are not yet signed; policy/command
+  signing belongs to later mitigation work.
 - No Alembic migrations, no rate limiting, no TLS termination and no
   multi-worker deployment. SQLite writes serialize, which is acceptable for
-  local agents. `create_all()` adds the `detections` table to an existing
-  runtime database but will not alter existing columns.
-- Detection read endpoints are unauthenticated in this local prototype; only
-  submission requires an agent API key.
+  local agents. `create_all()` adds new tables (`detections`,
+  `threat_reports`) to an existing runtime database but will not alter existing
+  columns.
+- Detection and threat-report read endpoints are unauthenticated in this local
+  prototype; only submissions require an agent API key. Anyone who can reach
+  the backend can read stored reports (which contain no packet payloads or
+  secrets, but do include indicators and flow metadata).
+- **What a report signature proves.** Verification proves that the holder of
+  the registered private key signed those exact canonical bytes and that they
+  match a persisted detection owned by the same node. It does not prove that
+  the detection is true, that the indicator is actually malicious, or that the
+  agent host is uncompromised. A compromised agent can still sign fabricated
+  reports about detections it submitted itself. There are no cross-node
+  reputation, corroboration or reputation-decay mechanisms yet.
+- **Clock and freshness.** `detected_at` and `report_created_at` are agent
+  timestamps; the backend records its own `received_at` but does not enforce
+  freshness windows, future-time bounds or report expiry. There is no report
+  revocation endpoint and no node key rotation; revocation currently requires
+  direct DB access to `Node.revoked_at`, which blocks future submissions but
+  does not delete or invalidate reports already stored.
+- **Canonicalization limitations.** The canonical JSON profile is a small
+  custom contract over Python's `json` module (sorted keys, compact
+  separators, UTC `Z` timestamps, no NaN). It is deterministic for the shared
+  Pydantic contract but is not RFC 8785/JCS and is not independently verified
+  against other language implementations. Version changes must bump the schema
+  version.
+- **Local key handling.** The agent's Ed25519 private key is stored in
+  `identity.json` on disk with best-effort `0600` permissions, which is weaker
+  on Windows. Local state caches signed reports and policy snapshots in
+  plaintext SQLite. Backend responses, logs and SQLite storage never contain
+  the private key or raw API key.
+- **Concurrency edge.** Duplicate/conflict handling is transactional for normal
+  single-process SQLite use, but a simultaneous race on the unique
+  `detection_id`/`report_id` constraints would surface as an unhandled
+  integrity error rather than a friendly `409`. Multi-worker deployment is out
+  of scope for this prototype.
 - PCAP replay is offline only, capped at 100 MB / 200,000 packets; packets that
   cannot be decoded are skipped and counted. PCAPNG is supported via Scapy's
   reader. Malformed/truncated files fail with a clear error and nonzero exit.
@@ -549,31 +794,44 @@ detections, and `--skip-ml` produced zero ML alerts.
   synthetic attack flows) is not evidence of real-world accuracy; there are no
   precision, recall or confidence guarantees. Retraining requires re-running
   `train-ml`; there is no model version registry or drift detection.
-- ML alerts are informational by contract and schema, but no Phase 2 consumer of
-  detections exists yet to exercise that exclusion end to end.
-- No threat sharing, approvals, kill switch, simulated blocking, dashboard or
-  frontend exists in this milestone.
+- ML alerts are informational by contract and schema. M4 enforces their
+  exclusion from threat reports in the report contract, the agent report
+  pipeline and backend ingestion; M5 sharing and mitigation consumers must keep
+  reading only `threat_reports` and/or `engine=rule`, `informational=false`
+  detections.
+- No threat intelligence distribution between nodes (M5), approvals, kill
+  switch, simulated blocking, dashboard or frontend exists in this milestone.
+  M4 stops at signed report creation, backend verification/storage and read
+  APIs.
 
-## What to understand before Phase 2
+## What M5 can reuse
 
-1. **Detections are data, not actions.** Phase 2 must read actionable rule
-   detections (`engine=rule`, `informational=false`) for signing/sharing and
-   must exclude `engine=ml` / `informational=true` rows from automatic sharing
-   or blocking. The DB stores these fields explicitly; keep that filter in
-   every future consumer.
-2. **Node ownership and future signatures.** `node_id` is derived from bearer
-   auth and the node's Ed25519 public key is already registered in M1.
-   Signed threat reports should sign the report body with the agent's private
-   key and have receivers verify it against the registered public key; the
-   existing `key_fingerprint` / public-key registration flow is the anchor.
-3. **Stable flow/evidence schema.** `FlowRecord`, `ML_FEATURE_NAMES` and
+1. **Verified report records, not raw detections.** M5 can read the persisted
+   `threat_reports` table or `GET /api/v1/threat-reports` and distribute
+   already-verified, signed records. Only actionable rule detections are ever
+   stored there; keep that invariant in every M5 consumer and never distribute
+   `engine=ml` / `informational=true` detections.
+2. **Shared canonicalization and signature verification.** `aegis_contracts`
+   already exports `ThreatReportPayload`, `SignedThreatReport`,
+   `ThreatReportRecord`, `canonical_threat_payload_bytes`,
+   `threat_payload_sha256`, `hash_matches`, `signature_matches` and
+   `sign_bytes`/`verify_bytes`. M5 receivers can re-verify the stored report
+   bytes against the originating node's registered public key
+   (`Node.public_key`, `key_fingerprint`) without reimplementing crypto.
+3. **Stable ids and audit trail.** Each report has an agent-generated
+   `report_id`, an original `detection_id`, a `payload_sha256` and one
+   `threat_report.recorded` audit event. M5 can key deliveries, approvals and
+   simulated blocks off these IDs and reuse the same idempotency/conflict
+   conventions.
+4. **Stable flow/evidence schema.** `FlowRecord`, `ML_FEATURE_NAMES` and
    `FLOW_SCHEMA_VERSION` live in `aegis_contracts` and are shared by the agent
    and backend. Changing the feature list requires bumping the schema version
    and retraining the model; loading rejects mismatched metadata.
-4. **Idempotency keys.** Detection IDs are agent-generated UUIDs and the
-   backend handles duplicate retries; a Phase 2 sharing protocol should reuse
-   the same `detection_id` (and later report IDs) for deduplication across
-   nodes.
-5. **Policies are not enforced yet.** The three nodes already carry different
-   starting policies (`auto` vs `approval` and an allowlist on `node-b`), ready
-   for simulated mitigation and approval workflows in Phase 2.
+5. **Node policy seeds and identity anchor.** The three nodes already carry
+   different starting policies (`auto` vs `approval` and an allowlist on
+   `node-b`), ready for simulated mitigation and approval workflows. Node
+   identity is bound to bearer auth plus the registered Ed25519 public key;
+   reuse that anchor for any signed commands or receipts M5 introduces.
+6. **Outbox starting point.** The agent already stores signed reports per
+   detection in `state.sqlite3` and reuses exact bytes on retry; M5 deliveries
+   can extend this local key/value state rather than inventing a new store.

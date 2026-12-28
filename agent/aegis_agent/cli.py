@@ -9,6 +9,7 @@ import signal
 import sys
 import threading
 from pathlib import Path
+from uuid import UUID
 
 from aegis_agent.client import (
     BackendClient,
@@ -122,7 +123,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         state.close()
 
 
-def _ensure_registered_for_replay(
+def _ensure_registered(
     *, identity, id_path: Path, state_root: Path, timeout: float
 ) -> None:
     """Register the local identity once if it has never registered."""
@@ -248,7 +249,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             seed_file=Path(args.seed_file) if args.seed_file else None,
             backend_url=args.backend_url,
         )
-        _ensure_registered_for_replay(
+        _ensure_registered(
             identity=identity,
             id_path=id_path,
             state_root=state_root,
@@ -290,6 +291,152 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         client.close()
 
     _print_replay_summary(result, identity.name)
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    from aegis_agent.reports import (
+        ThreatReportError,
+        get_or_create_signed_report,
+        is_actionable_detection,
+        report_state_key,
+        signed_report_from_record,
+    )
+
+    configure_logging(args.log_level)
+    state_root = Path(args.state_root)
+    try:
+        validate_agent_name(args.name)
+        identity, id_path, _created = resolve_identity(
+            state_root,
+            args.name,
+            seed_file=Path(args.seed_file) if args.seed_file else None,
+            backend_url=args.backend_url,
+        )
+        _ensure_registered(
+            identity=identity,
+            id_path=id_path,
+            state_root=state_root,
+            timeout=args.timeout,
+        )
+    except IdentityError as exc:
+        logger.error("identity error: %s", exc)
+        return 2
+    except TransientBackendError as exc:
+        logger.error("backend unavailable during registration: %s", exc)
+        return 2
+    except AgentFatalError as exc:
+        logger.error("agent error: %s", exc)
+        return 1
+
+    state = LocalState(_state_database_path(state_root, identity.name))
+    client = BackendClient(identity.backend_url, identity.api_key, timeout=args.timeout)
+    try:
+        detections = client.list_detections(node=identity.name, limit=args.limit)
+        existing_reports = client.list_threat_reports(node=identity.name, limit=500)
+        existing_by_detection = {record.detection_id: record for record in existing_reports}
+
+        owned_eligible = [
+            detection
+            for detection in detections
+            if detection.node_id == identity.node_id
+            and detection.node_name == identity.name
+            and is_actionable_detection(detection)
+        ]
+
+        if args.detection_id:
+            try:
+                target_id = UUID(args.detection_id)
+            except ValueError:
+                logger.error("invalid --detection-id: %s", args.detection_id)
+                return 2
+            match = next(
+                (item for item in detections if item.detection_id == target_id), None
+            )
+            if match is None:
+                logger.error(
+                    "detection %s was not found for node %s", target_id, identity.name
+                )
+                return 1
+            if match.node_id != identity.node_id or match.node_name != identity.name:
+                logger.error("detection %s does not belong to %s", target_id, identity.name)
+                return 1
+            if not is_actionable_detection(match):
+                logger.error(
+                    "detection %s is not reportable (engine=%s informational=%s "
+                    "severity=%s): only actionable rule detections can be reported",
+                    target_id,
+                    match.engine.value,
+                    match.informational,
+                    match.severity.value,
+                )
+                return 1
+            selected = [match]
+        else:
+            selected = [
+                item
+                for item in owned_eligible
+                if item.detection_id not in existing_by_detection
+            ]
+
+        if not selected:
+            print(f"No eligible threat reports to submit for {identity.name}.")
+            return 0
+
+        submitted = []
+        for detection in selected:
+            existing_record = existing_by_detection.get(detection.detection_id)
+            if existing_record is not None:
+                # Explicit repeat: resubmit the exact already-stored report so
+                # the backend handles it idempotently as a duplicate.
+                report = signed_report_from_record(existing_record)
+                state.set_json(
+                    report_state_key(detection.detection_id),
+                    report.model_dump(mode="json"),
+                )
+            else:
+                report, _created = get_or_create_signed_report(detection, identity, state)
+            response = client.submit_threat_report(report)
+            submitted.append((detection, response))
+    except ThreatReportError as exc:
+        logger.error("threat report error: %s", exc)
+        return 1
+    except TransientBackendError as exc:
+        logger.error("backend unavailable: %s", exc)
+        return 2
+    except BackendHTTPError as exc:
+        logger.error(
+            "backend rejected threat report: HTTP %s %s (%s)",
+            exc.status_code,
+            exc.code,
+            exc.message,
+        )
+        return 1
+    except BackendProtocolError as exc:
+        logger.error("backend protocol error: %s", exc)
+        return 1
+    finally:
+        client.close()
+        state.close()
+
+    duplicates = sum(1 for _detection, response in submitted if response.duplicate)
+    print(
+        f"Threat reports for {identity.name}: {len(submitted)} submitted "
+        f"({duplicates} idempotent duplicate(s))"
+    )
+    for _detection, response in submitted:
+        record = response.report
+        status = "duplicate" if response.duplicate else "accepted"
+        print(
+            f"  - {status}: report_id={record.report_id} detection_id={record.detection_id}"
+        )
+        print(
+            f"    rule={record.rule_id} severity={record.severity.value} "
+            f"indicator={record.threat_indicator} engine={record.engine}"
+        )
+        print(f"    payload_sha256={record.payload_sha256}")
+        print(f"    signature={record.signature}")
+        print(f"    received_at={record.received_at.isoformat()}")
     return 0
 
 
@@ -427,6 +574,47 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
     )
     train_parser.set_defaults(handler=_cmd_train_ml)
+
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Create, sign and submit threat reports for actionable rule detections.",
+    )
+    report_parser.add_argument("--name", required=True, help="Agent/node name, e.g. node-a")
+    report_parser.add_argument(
+        "--detection-id",
+        help=(
+            "Report one specific detection. If it is already reported, the exact stored "
+            "signed report is resubmitted idempotently."
+        ),
+    )
+    report_parser.add_argument(
+        "--seed-file",
+        help="Seed file for a first-time identity (not needed after 'run' has registered).",
+    )
+    report_parser.add_argument(
+        "--state-root",
+        default="runtime/agents",
+        help="Directory holding each agent's private local state (default: runtime/agents).",
+    )
+    report_parser.add_argument(
+        "--backend-url",
+        help="Override the backend URL from the seed file (first run only).",
+    )
+    report_parser.add_argument(
+        "--limit",
+        type=int,
+        default=500,
+        help="Maximum detections to inspect (1-500, default 500).",
+    )
+    report_parser.add_argument(
+        "--timeout", type=_positive_float, default=5.0, help="HTTP timeout (seconds)."
+    )
+    report_parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    report_parser.set_defaults(handler=_cmd_report)
 
     show_parser = subparsers.add_parser(
         "show",

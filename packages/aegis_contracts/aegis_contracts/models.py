@@ -7,16 +7,18 @@ FastAPI routes and the agent HTTP client.
 
 from __future__ import annotations
 
-from datetime import datetime
+import ipaddress
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 ML_ANOMALY_RULE_ID = "isolation_forest_anomaly"
 FLOW_SCHEMA_VERSION = 1
+THREAT_REPORT_SCHEMA_VERSION = 1
 
 
 class PolicyMode(str, Enum):
@@ -224,3 +226,84 @@ class DetectionIngestResponse(BaseModel):
 
     duplicate: bool
     detection: DetectionRecord
+
+
+class ThreatReportPayload(BaseModel):
+    """Unsigned actionable threat report derived from one rule detection.
+
+    This is the canonical signed payload. It deliberately excludes packet
+    payloads, credentials, node-supplied secrets and informational findings.
+    ``threat_indicator`` is the source IP indicator canonicalized as an IP
+    address. ML anomalies and informational severities are rejected here, and
+    the backend additionally verifies the report against the persisted
+    detection.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = THREAT_REPORT_SCHEMA_VERSION
+    report_id: UUID
+    detection_id: UUID
+    origin_node_id: UUID
+    origin_node_name: str = Field(
+        min_length=2, max_length=32, pattern=r"^[a-z0-9][a-z0-9-]{1,31}$"
+    )
+    engine: Literal["rule"] = "rule"
+    threat_indicator: str = Field(min_length=2, max_length=64)
+    rule_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    title: str = Field(min_length=1, max_length=200)
+    explanation: str = Field(min_length=1, max_length=2000)
+    severity: DetectionSeverity
+    detected_at: datetime
+    evidence: list[FlowRecord] = Field(min_length=1, max_length=50)
+    report_created_at: datetime
+
+    @field_validator("threat_indicator")
+    @classmethod
+    def _canonicalize_threat_indicator(cls, value: str) -> str:
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError as exc:
+            raise ValueError(
+                "threat_indicator must be a valid IPv4 or IPv6 address"
+            ) from exc
+
+    @field_validator("detected_at", "report_created_at")
+    @classmethod
+    def _normalize_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def _validate_actionable(self) -> ThreatReportPayload:
+        if self.rule_id == ML_ANOMALY_RULE_ID:
+            raise ValueError("ML anomaly findings cannot be included in threat reports")
+        if self.severity == DetectionSeverity.INFO:
+            raise ValueError("Informational severity cannot be used in threat reports")
+        return self
+
+
+class SignedThreatReport(ThreatReportPayload):
+    """A threat report payload together with its SHA-256 hash and signature."""
+
+    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    signature: str = Field(min_length=1, max_length=256)
+
+    def unsigned_payload(self) -> ThreatReportPayload:
+        return ThreatReportPayload.model_validate(
+            {name: getattr(self, name) for name in ThreatReportPayload.model_fields}
+        )
+
+
+class ThreatReportRecord(SignedThreatReport):
+    """A persisted, verified threat report returned by the backend."""
+
+    received_at: datetime
+
+
+class ThreatReportIngestResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    duplicate: bool
+    report: ThreatReportRecord

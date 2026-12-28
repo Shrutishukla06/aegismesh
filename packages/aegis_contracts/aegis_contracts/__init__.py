@@ -1,5 +1,10 @@
 """Shared wire contracts and cryptographic identity helpers for AegisMesh."""
 
+from aegis_contracts.canonical import (
+    canonical_json_bytes,
+    canonical_json_text,
+    normalize_canonical_value,
+)
 from aegis_contracts.crypto import (
     decode_public_key,
     encode_public_key,
@@ -7,11 +12,14 @@ from aegis_contracts.crypto import (
     load_private_key_pem,
     public_key_fingerprint,
     serialize_private_key_pem,
+    sign_bytes,
+    verify_bytes,
 )
 from aegis_contracts.models import (
     FLOW_SCHEMA_VERSION,
     ML_ANOMALY_RULE_ID,
     ML_FEATURE_NAMES,
+    THREAT_REPORT_SCHEMA_VERSION,
     AgentRegisterRequest,
     AgentRegisterResponse,
     DetectionEngine,
@@ -25,12 +33,25 @@ from aegis_contracts.models import (
     HeartbeatResponse,
     PolicyMode,
     PolicySnapshot,
+    SignedThreatReport,
+    ThreatReportIngestResponse,
+    ThreatReportPayload,
+    ThreatReportRecord,
+)
+from aegis_contracts.threat_reports import (
+    canonical_threat_payload_bytes,
+    hash_matches,
+    sign_threat_payload,
+    signature_matches,
+    threat_payload_sha256,
+    unsigned_threat_payload,
 )
 
 __all__ = [
     "FLOW_SCHEMA_VERSION",
     "ML_ANOMALY_RULE_ID",
     "ML_FEATURE_NAMES",
+    "THREAT_REPORT_SCHEMA_VERSION",
     "AgentRegisterRequest",
     "AgentRegisterResponse",
     "DetectionEngine",
@@ -44,10 +65,25 @@ __all__ = [
     "HeartbeatResponse",
     "PolicyMode",
     "PolicySnapshot",
+    "SignedThreatReport",
+    "ThreatReportIngestResponse",
+    "ThreatReportPayload",
+    "ThreatReportRecord",
+    "canonical_json_bytes",
+    "canonical_json_text",
+    "canonical_threat_payload_bytes",
     "decode_public_key",
     "encode_public_key",
     "generate_ed25519_private_key",
+    "hash_matches",
     "load_private_key_pem",
+    "normalize_canonical_value",
     "public_key_fingerprint",
     "serialize_private_key_pem",
+    "sign_bytes",
+    "sign_threat_payload",
+    "signature_matches",
+    "threat_payload_sha256",
+    "unsigned_threat_payload",
+    "verify_bytes",
 ]

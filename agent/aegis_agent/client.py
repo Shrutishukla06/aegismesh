@@ -9,9 +9,13 @@ from aegis_contracts import (
     AgentRegisterRequest,
     AgentRegisterResponse,
     DetectionIngestResponse,
+    DetectionRecord,
     DetectionReport,
     HeartbeatRequest,
     HeartbeatResponse,
+    SignedThreatReport,
+    ThreatReportIngestResponse,
+    ThreatReportRecord,
 )
 
 
@@ -86,9 +90,22 @@ class BackendClient:
             "Accept": "application/json",
         }
 
-    def _post_json(self, path: str, payload: dict[str, object]) -> dict[str, object]:
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, object] | None = None,
+        params: dict[str, object] | None = None,
+    ) -> object:
+        request_kwargs: dict[str, object] = {
+            "headers": self._headers(),
+            "params": params,
+        }
+        if payload is not None:
+            request_kwargs["json"] = payload
         try:
-            response = self._client.post(self._url(path), headers=self._headers(), json=payload)
+            response = self._client.request(method, self._url(path), **request_kwargs)
         except httpx.HTTPError as exc:
             # Never include request headers or the API key in the error.
             raise TransientBackendError(
@@ -111,9 +128,18 @@ class BackendClient:
             body = response.json()
         except ValueError as exc:
             raise BackendProtocolError("Backend returned a non-JSON response.") from exc
+        return body
+
+    def _post_json(self, path: str, payload: dict[str, object]) -> dict[str, object]:
+        body = self._request_json("POST", path, payload=payload)
         if not isinstance(body, dict):
             raise BackendProtocolError("Backend returned a non-object JSON response.")
         return body
+
+    def _get_json(
+        self, path: str, *, params: dict[str, object] | None = None
+    ) -> object:
+        return self._request_json("GET", path, params=params)
 
     def register(self, payload: AgentRegisterRequest) -> AgentRegisterResponse:
         body = self._post_json(
@@ -141,6 +167,67 @@ class BackendClient:
             return DetectionIngestResponse.model_validate(body)
         except ValidationError as exc:
             raise BackendProtocolError("Backend detection response failed validation.") from exc
+
+    def submit_threat_report(
+        self, payload: SignedThreatReport
+    ) -> ThreatReportIngestResponse:
+        body = self._post_json(
+            "/api/v1/agent/threat-reports", payload.model_dump(mode="json")
+        )
+        try:
+            return ThreatReportIngestResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend threat report response failed validation."
+            ) from exc
+
+    def list_detections(
+        self,
+        *,
+        node: str | None = None,
+        engine: str | None = None,
+        rule_id: str | None = None,
+        limit: int = 100,
+    ) -> list[DetectionRecord]:
+        params: dict[str, object] = {"limit": limit}
+        if node is not None:
+            params["node"] = node
+        if engine is not None:
+            params["engine"] = engine
+        if rule_id is not None:
+            params["rule_id"] = rule_id
+        body = self._get_json("/api/v1/detections", params=params)
+        if not isinstance(body, list):
+            raise BackendProtocolError("Backend returned a non-list JSON response.")
+        try:
+            return [DetectionRecord.model_validate(item) for item in body]
+        except ValidationError as exc:
+            raise BackendProtocolError("Backend detection list failed validation.") from exc
+
+    def list_threat_reports(
+        self,
+        *,
+        node: str | None = None,
+        detection_id: object | None = None,
+        threat_indicator: str | None = None,
+        limit: int = 100,
+    ) -> list[ThreatReportRecord]:
+        params: dict[str, object] = {"limit": limit}
+        if node is not None:
+            params["node"] = node
+        if detection_id is not None:
+            params["detection_id"] = str(detection_id)
+        if threat_indicator is not None:
+            params["threat_indicator"] = threat_indicator
+        body = self._get_json("/api/v1/threat-reports", params=params)
+        if not isinstance(body, list):
+            raise BackendProtocolError("Backend returned a non-list JSON response.")
+        try:
+            return [ThreatReportRecord.model_validate(item) for item in body]
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend threat report list failed validation."
+            ) from exc
 
     def close(self) -> None:
         if self._owns_client:
