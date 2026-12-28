@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -33,6 +33,18 @@ class Settings(BaseSettings):
 
     # Written into generated seed files so agents know where the backend lives.
     agent_backend_url: str = "http://127.0.0.1:8000"
+
+    # Optional shared operator bearer token for M6 policy/approval/audit APIs.
+    # Never defaulted and never logged; when unset operator routes fail closed.
+    operator_token: str | None = Field(default=None, repr=False)
+
+    @field_validator("operator_token", mode="before")
+    @classmethod
+    def _normalize_operator_token(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
 
     @model_validator(mode="after")
     def _validate_liveness_window(self) -> Settings:

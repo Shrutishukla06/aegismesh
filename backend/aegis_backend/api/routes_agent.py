@@ -25,6 +25,7 @@ from aegis_contracts import (
     HeartbeatRequest,
     HeartbeatResponse,
     NodePublicIdentity,
+    PolicySnapshot,
 )
 
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
@@ -78,6 +79,15 @@ def heartbeat(
         offline_after_seconds=settings.offline_after_seconds,
         policy=policy_snapshot(node),
     )
+
+
+@router.get("/policy", response_model=PolicySnapshot)
+def read_own_policy(
+    node: Node = Depends(get_current_node),
+) -> PolicySnapshot:
+    """Return the authenticated node's current backend policy snapshot."""
+
+    return policy_snapshot(node)
 
 
 @router.get("/nodes/{name}/identity", response_model=NodePublicIdentity)

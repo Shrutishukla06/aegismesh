@@ -21,6 +21,7 @@ def settings(tmp_path: Path) -> Settings:
         heartbeat_interval_seconds=3,
         offline_after_seconds=15,
         log_level="WARNING",
+        operator_token="test-operator-token",
     )
 
 

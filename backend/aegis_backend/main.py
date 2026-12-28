@@ -14,6 +14,8 @@ from aegis_backend.api import (
     routes_agent,
     routes_detections,
     routes_health,
+    routes_mitigation,
+    routes_operator,
     routes_threat_reports,
 )
 from aegis_backend.config import Settings, get_settings
@@ -78,6 +80,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_detections.router)
     app.include_router(routes_threat_reports.agent_router)
     app.include_router(routes_threat_reports.router)
+    app.include_router(routes_mitigation.agent_router)
+    app.include_router(routes_operator.router)
     return app
 
 

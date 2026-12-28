@@ -45,6 +45,13 @@ def _state_database_path(state_root: Path, name: str) -> Path:
     return state_root / name / "state.sqlite3"
 
 
+def _clear_inherited_local_state(state_root: Path, name: str) -> None:
+    """Remove local caches left by a deleted identity with the same name."""
+
+    for filename in ("state.sqlite3", "intel.sqlite3", "mitigation.sqlite3"):
+        (state_root / name / filename).unlink(missing_ok=True)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     configure_logging(args.log_level)
     state_root = Path(args.state_root)
@@ -62,9 +69,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     state_path = _state_database_path(state_root, args.name)
     if created:
-        # A new identity must not inherit cached policy/heartbeat data left by
-        # a deleted identity file for the same name.
-        state_path.unlink(missing_ok=True)
+        # A new identity must not inherit cached policy/heartbeat/intel data
+        # left by a deleted identity file for the same name.
+        _clear_inherited_local_state(state_root, args.name)
         logger.info("created local identity for %s at %s", args.name, id_path)
 
     state = LocalState(state_path)
@@ -243,12 +250,14 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
     try:
         validate_agent_name(args.name)
-        identity, id_path, _created = resolve_identity(
+        identity, id_path, created = resolve_identity(
             state_root,
             args.name,
             seed_file=Path(args.seed_file) if args.seed_file else None,
             backend_url=args.backend_url,
         )
+        if created:
+            _clear_inherited_local_state(state_root, args.name)
         _ensure_registered(
             identity=identity,
             id_path=id_path,
@@ -307,12 +316,14 @@ def _cmd_report(args: argparse.Namespace) -> int:
     state_root = Path(args.state_root)
     try:
         validate_agent_name(args.name)
-        identity, id_path, _created = resolve_identity(
+        identity, id_path, created = resolve_identity(
             state_root,
             args.name,
             seed_file=Path(args.seed_file) if args.seed_file else None,
             backend_url=args.backend_url,
         )
+        if created:
+            _clear_inherited_local_state(state_root, args.name)
         _ensure_registered(
             identity=identity,
             id_path=id_path,
@@ -445,12 +456,14 @@ def _cmd_sync_intel(args: argparse.Namespace) -> int:
     state_root = Path(args.state_root)
     try:
         validate_agent_name(args.name)
-        identity, id_path, _created = resolve_identity(
+        identity, id_path, created = resolve_identity(
             state_root,
             args.name,
             seed_file=Path(args.seed_file) if args.seed_file else None,
             backend_url=args.backend_url,
         )
+        if created:
+            _clear_inherited_local_state(state_root, args.name)
         _ensure_registered(
             identity=identity,
             id_path=id_path,
@@ -492,6 +505,121 @@ def _cmd_sync_intel(args: argparse.Namespace) -> int:
     if not result.get("complete", False):
         logger.error("threat intelligence sync did not complete; cursor not fully advanced")
         return 1
+    return 0
+
+
+def _cmd_mitigate(args: argparse.Namespace) -> int:
+    from aegis_agent.mitigation import (
+        MitigationError,
+        evaluate_policy_with_backend,
+        mitigation_db_path,
+        run_mitigation_cycle,
+    )
+    from aegis_agent.policy import PolicyError
+
+    configure_logging(args.log_level)
+    state_root = Path(args.state_root)
+    try:
+        validate_agent_name(args.name)
+        identity, id_path, created = resolve_identity(
+            state_root,
+            args.name,
+            seed_file=Path(args.seed_file) if args.seed_file else None,
+            backend_url=args.backend_url,
+        )
+        if created:
+            _clear_inherited_local_state(state_root, args.name)
+        _ensure_registered(
+            identity=identity,
+            id_path=id_path,
+            state_root=state_root,
+            timeout=args.timeout,
+        )
+    except IdentityError as exc:
+        logger.error("identity error: %s", exc)
+        return 2
+    except TransientBackendError as exc:
+        logger.error("backend unavailable during registration: %s", exc)
+        return 2
+    except AgentFatalError as exc:
+        logger.error("agent error: %s", exc)
+        return 1
+
+    client = BackendClient(identity.backend_url, identity.api_key, timeout=args.timeout)
+    try:
+        if args.dry_run:
+            result = evaluate_policy_with_backend(identity, client, state_root)
+        else:
+            result = run_mitigation_cycle(identity, client, state_root)
+    except TransientBackendError as exc:
+        logger.error("backend unavailable: %s", exc)
+        return 2
+    except BackendHTTPError as exc:
+        logger.error(
+            "backend rejected mitigation operation: HTTP %s %s (%s)",
+            exc.status_code,
+            exc.code,
+            exc.message,
+        )
+        return 1
+    except BackendProtocolError as exc:
+        logger.error("backend protocol error: %s", exc)
+        return 1
+    except (PolicyError, MitigationError) as exc:
+        logger.error("mitigation refused (fail closed): %s", exc)
+        return 1
+    finally:
+        client.close()
+
+    print(json.dumps(result, indent=2, sort_keys=True))
+    if args.dry_run:
+        return 0
+    deferred_types = [
+        result.get("approvals", {}).get("sync_error_type"),
+        result.get("audit_error_type"),
+    ]
+    deferred_types = [item for item in deferred_types if item]
+    if not deferred_types:
+        return 0
+    if all(item == "TransientBackendError" for item in deferred_types):
+        logger.error("some mitigation synchronization is pending retry")
+        return 2
+    logger.error("some mitigation synchronization failed")
+    return 1
+
+
+def _cmd_show_mitigations(args: argparse.Namespace) -> int:
+    from aegis_agent.mitigation import MitigationError, MitigationStore, mitigation_db_path
+    from aegis_agent.policy import PolicyError
+
+    state_root = Path(args.state_root)
+    path = identity_path(state_root, args.name)
+    try:
+        identity = load_identity(path)
+    except IdentityError as exc:
+        print(f"Cannot show mitigation state: {exc}", file=sys.stderr)
+        return 2
+
+    summary: dict[str, object] = {
+        "name": identity.name,
+        "node_id": str(identity.node_id),
+        "cached_policy": None,
+        "decisions": [],
+        "actions": [],
+        "simulated_blocks": [],
+        "events": [],
+        "pending_audit_events": 0,
+    }
+    db_path = mitigation_db_path(state_root, args.name)
+    if db_path.exists():
+        try:
+            with MitigationStore(db_path) as store:
+                local = store.summary(identity.node_id)
+        except (PolicyError, MitigationError) as exc:
+            print(f"Cannot read mitigation state: {exc}", file=sys.stderr)
+            return 1
+        summary.update(local)
+    print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
 
 
@@ -698,6 +826,50 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
     )
     sync_parser.set_defaults(handler=_cmd_sync_intel)
+
+    mitigate_parser = subparsers.add_parser(
+        "mitigate",
+        help=(
+            "Fetch policy, evaluate locally verified intel, simulate permitted "
+            "blocks and synchronize approvals/audit."
+        ),
+    )
+    mitigate_parser.add_argument("--name", required=True, help="Agent/node name, e.g. node-a")
+    mitigate_parser.add_argument(
+        "--seed-file",
+        help="Seed file for a first-time identity (not needed after 'run' has registered).",
+    )
+    mitigate_parser.add_argument(
+        "--state-root",
+        default="runtime/agents",
+        help="Directory holding each agent's private local state (default: runtime/agents).",
+    )
+    mitigate_parser.add_argument(
+        "--backend-url",
+        help="Override the backend URL from the seed file (first run only).",
+    )
+    mitigate_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Persist policy decisions only; do not create or execute mitigation actions.",
+    )
+    mitigate_parser.add_argument(
+        "--timeout", type=_positive_float, default=5.0, help="HTTP timeout (seconds)."
+    )
+    mitigate_parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    mitigate_parser.set_defaults(handler=_cmd_mitigate)
+
+    show_mitigations_parser = subparsers.add_parser(
+        "show-mitigations",
+        help="Show local policy decisions, simulated actions, blocks and audit outbox.",
+    )
+    show_mitigations_parser.add_argument("--name", required=True)
+    show_mitigations_parser.add_argument("--state-root", default="runtime/agents")
+    show_mitigations_parser.set_defaults(handler=_cmd_show_mitigations)
 
     show_parser = subparsers.add_parser(
         "show",

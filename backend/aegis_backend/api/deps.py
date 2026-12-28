@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import Iterator
 from typing import Annotated
 
@@ -30,12 +31,18 @@ def get_db(request: Request) -> Iterator[Session]:
         session.close()
 
 
-def _extract_bearer_token(authorization: str | None) -> str:
+def _extract_bearer_token(
+    authorization: str | None,
+    *,
+    code: str = "invalid_api_key",
+    missing_message: str = "Missing agent API key.",
+    malformed_message: str = "Authorization header must use the Bearer scheme.",
+) -> str:
     if not authorization:
         raise APIError(
             401,
-            "invalid_api_key",
-            "Missing agent API key.",
+            code,
+            missing_message,
             headers={"WWW-Authenticate": "Bearer"},
         )
     scheme, separator, token = authorization.partition(" ")
@@ -43,8 +50,8 @@ def _extract_bearer_token(authorization: str | None) -> str:
     if not separator or scheme.lower() != "bearer" or not token:
         raise APIError(
             401,
-            "invalid_api_key",
-            "Authorization header must use the Bearer scheme.",
+            code,
+            malformed_message,
             headers={"WWW-Authenticate": "Bearer"},
         )
     return token
@@ -72,3 +79,37 @@ def get_current_node(
     if node.revoked_at is not None:
         raise APIError(403, "node_revoked", "This node has been revoked.")
     return node
+
+
+def get_current_operator(
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    settings: Settings = Depends(get_app_settings),
+) -> str:
+    """Authenticate an operator using the configured shared bearer token.
+
+    Operator APIs fail closed when no token is configured. The token is never
+    stored in responses, audit details or logs and comparisons are
+    constant-time.
+    """
+
+    expected = settings.operator_token
+    if not expected:
+        raise APIError(
+            503,
+            "operator_auth_not_configured",
+            "Operator authentication is not configured on this backend.",
+        )
+    token = _extract_bearer_token(
+        authorization,
+        code="invalid_operator_token",
+        missing_message="Missing operator bearer token.",
+        malformed_message="Operator authorization header must use the Bearer scheme.",
+    )
+    if not hmac.compare_digest(token, expected):
+        raise APIError(
+            401,
+            "invalid_operator_token",
+            "Invalid operator bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return "operator"

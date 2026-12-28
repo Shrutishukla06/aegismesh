@@ -1,8 +1,9 @@
-"""Database models for nodes, audit events, detections and signed threat reports.
+"""Database models for nodes, audit events, detections, reports and mitigation.
 
 A detection and a threat report are stored with their originating node so every
-row has a clear agent owner before collaborative sharing is introduced.
-Proposals and mitigation tables belong to later milestones.
+row has a clear agent owner. M6 adds backend approval records and an idempotent
+audit mirror; mitigation execution itself remains local to each agent and is
+always simulated. No backend table drives a real firewall.
 """
 
 from __future__ import annotations
@@ -147,4 +148,68 @@ class ThreatReport(Base):
         return (
             f"ThreatReport(id={self.id!s}, detection_id={self.detection_id!s}, "
             f"node_id={self.node_id!s}, rule_id={self.rule_id!r})"
+        )
+
+
+class MitigationApproval(Base):
+    """Operator authorization record for one pending simulated action.
+
+    The action itself is created and executed only by the owning agent after it
+    freshly fetches and evaluates its own policy. This backend row is approval
+    evidence, not another agent's mitigation decision.
+    """
+
+    __tablename__ = "mitigation_approvals"
+
+    # The agent-generated action_id is the idempotency key.
+    action_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    node_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("nodes.id"), nullable=False, index=True
+    )
+    decision_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    report_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    threat_indicator: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    action_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="simulated_block_ip"
+    )
+    policy_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    def __repr__(self) -> str:  # Keep log/repr output small and secret-free.
+        return (
+            f"MitigationApproval(action_id={self.action_id!s}, node_id={self.node_id!s}, "
+            f"status={self.status!r})"
+        )
+
+
+class MitigationAuditEvent(Base):
+    """Idempotent backend mirror of an agent's local mitigation audit event."""
+
+    __tablename__ = "mitigation_audit_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    node_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("nodes.id"), nullable=False, index=True
+    )
+    action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"MitigationAuditEvent(id={self.id!s}, node_id={self.node_id!s}, "
+            f"action={self.action!r})"
         )

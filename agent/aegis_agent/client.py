@@ -12,12 +12,19 @@ from pydantic import ValidationError
 from aegis_contracts import (
     AgentRegisterRequest,
     AgentRegisterResponse,
+    ApprovalIngestResponse,
+    ApprovalRecord,
+    ApprovalRequestCreate,
+    ApprovalStatus,
     DetectionIngestResponse,
     DetectionRecord,
     DetectionReport,
     HeartbeatRequest,
     HeartbeatResponse,
+    MitigationAuditEventCreate,
+    MitigationAuditIngestResponse,
     NodePublicIdentity,
+    PolicySnapshot,
     SignedThreatReport,
     ThreatReportIngestResponse,
     ThreatReportRecord,
@@ -293,6 +300,64 @@ class BackendClient:
         except ValidationError as exc:
             raise BackendProtocolError(
                 "Backend node identity response failed validation."
+            ) from exc
+
+    def get_policy(self) -> PolicySnapshot:
+        body = self._get_json("/api/v1/agent/policy")
+        if not isinstance(body, dict):
+            raise BackendProtocolError("Backend returned a non-object JSON response.")
+        try:
+            return PolicySnapshot.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend policy response failed validation."
+            ) from exc
+
+    def create_approval_request(
+        self, payload: ApprovalRequestCreate
+    ) -> ApprovalIngestResponse:
+        body = self._post_json(
+            "/api/v1/agent/mitigation/approval-requests",
+            payload.model_dump(mode="json"),
+        )
+        try:
+            return ApprovalIngestResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend approval response failed validation."
+            ) from exc
+
+    def list_approvals(
+        self,
+        *,
+        status: ApprovalStatus | None = None,
+        limit: int = 500,
+    ) -> list[ApprovalRecord]:
+        params: dict[str, object] = {"limit": limit}
+        if status is not None:
+            params["status"] = status.value
+        body = self._get_json("/api/v1/agent/mitigation/approvals", params=params)
+        if not isinstance(body, list):
+            raise BackendProtocolError("Backend returned a non-list JSON response.")
+        try:
+            return [ApprovalRecord.model_validate(item) for item in body]
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend approval list failed validation."
+            ) from exc
+
+    def submit_mitigation_event(
+        self, payload: MitigationAuditEventCreate
+    ) -> MitigationAuditIngestResponse:
+        body = self._post_json(
+            "/api/v1/agent/mitigation/events",
+            payload.model_dump(mode="json"),
+        )
+        try:
+            return MitigationAuditIngestResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend mitigation audit response failed validation."
             ) from exc
 
     def close(self) -> None:

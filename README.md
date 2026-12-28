@@ -6,7 +6,7 @@ Servers B and C verify it and decide independently whether to simulate a
 block.** This repository is a hackathon build of that idea; it is not a
 production security product.
 
-## Current status: Phase 2 M5 complete (M0-M5 complete)
+## Current status: Phase 2 M6 complete (M0-M6 complete)
 
 Implemented and verified:
 
@@ -43,9 +43,21 @@ Implemented and verified:
   Permanently invalid reports are quarantined without blocking the cursor;
   transient failures leave the cursor unchanged. ML and informational findings
   can never enter trusted local intelligence.
+- **M6 policy-driven simulated mitigation:** each agent fetches its own fresh
+  policy snapshot, re-verifies locally stored intelligence, evaluates ordered
+  safety gates (actionability, kill switch, `off` mode, allowlist, duplicate
+  action, then `auto` execute or `approval` request), and records a durable
+  decision in its per-agent `mitigation.sqlite3`. `auto` creates a
+  **simulated-only** block record; `approval` submits an idempotent request that
+  an authenticated operator can approve or reject. Every decision, approval
+  synchronization step and simulated action is append-only audited locally and
+  mirrored to the backend through a retryable outbox. The backend adds
+  authenticated operator policy/kill-switch/approval/audit APIs and CLI
+  commands. Policies, approvals, actions and audit survive restarts. No OS
+  firewall or real host/network change is made anywhere.
 
-Not started yet (Phase 2): simulated mitigation/blocking, approvals, kill
-switch, dashboard and frontend (M6+). No firewall is modified anywhere.
+Not started yet (Phase 2): dashboard and frontend (M7+). No firewall is
+modified anywhere.
 
 ## How the pieces fit together
 
@@ -55,11 +67,13 @@ switch, dashboard and frontend (M6+). No firewall is modified anywhere.
   | identity.json     |     | identity.json     |     | identity.json     |
   | state.sqlite3     |     | state.sqlite3     |     | state.sqlite3     |
   | intel.sqlite3     |     | intel.sqlite3     |     | intel.sqlite3     |
+  | mitigation.sqlite3|     | mitigation.sqlite3|     | mitigation.sqlite3|
   +---------+---------+     +---------+---------+     +---------+---------+
             |                         |                         |
             |  HTTP/JSON + Bearer API key (loopback dev)       |
             |  register, heartbeat, detections, signed reports,|
-            |  shared-report sync + origin public-key lookup   |
+            |  shared-report sync + origin public-key lookup,  |
+            |  fresh policy fetch, approvals + audit outbox    |
             +-------------------------+-------------------------+
                                       v
                          +----------------------------------+
@@ -69,6 +83,9 @@ switch, dashboard and frontend (M6+). No firewall is modified anywhere.
                          | /api/v1/agent/nodes/{name}/identity |
                          | /api/v1/agent/detections         |
                          | /api/v1/agent/threat-reports     |
+                         | /api/v1/agent/policy             |
+                         | /api/v1/agent/mitigation/...     |
+                         | /api/v1/operator/... (token)     |
                          | /api/v1/detections               |
                          | /api/v1/threat-reports           |
                          | /health                          |
@@ -78,7 +95,8 @@ switch, dashboard and frontend (M6+). No firewall is modified anywhere.
                          +----------------------------------+
                          | SQLite runtime/aegis.db          |
                          | nodes, events, detections,       |
-                         | threat_reports                   |
+                         | threat_reports, approvals,       |
+                         | mitigation audit mirror          |
                          +----------------------------------+
 ```
 
@@ -109,8 +127,11 @@ Replay is an offline subcommand of the same independent agent executable:
 | `node-b` | `auto` | `203.0.113.10/32` |
 | `node-c` | `approval` | none |
 
-These policies are seeded values only in M2/M3. Policy editing and enforcement
-arrive with mitigation in a later milestone.
+M6 makes these policies live: operators update them with optimistic version
+checking through the authenticated operator API or backend CLI, and each agent
+fetches its own fresh snapshot before mitigation. Seeded `node-b` allowlists
+`203.0.113.10/32`; update it via the policy API/CLI if a demo indicator must be
+allowlisted (the synthetic `port-scan.pcap` uses `203.0.113.50`).
 
 ## Project structure
 
@@ -125,8 +146,8 @@ AegisMesh-Prototype/
 |-- agent/
 |   |-- pyproject.toml
 |   |-- aegis_agent/
-|   |   |-- cli.py              # run, replay, train-ml, report, sync-intel, show
-|   |   |-- client.py           # authenticated HTTP client (detections, reports, intel)
+|   |   |-- cli.py              # run, replay, train-ml, report, sync-intel, mitigate, show-mitigations, show
+|   |   |-- client.py           # authenticated HTTP client (detections, reports, intel, policy, approvals, audit)
 |   |   |-- pcap.py             # offline PCAP/PCAPNG loader, PcapError, stats
 |   |   |-- flows.py            # bidirectional flow extraction + timeouts
 |   |   |-- rules.py            # four explainable rule detectors
@@ -134,6 +155,8 @@ AegisMesh-Prototype/
 |   |   |-- replay.py           # analyze PCAP -> rules + ML -> submit
 |   |   |-- reports.py          # build, hash, sign and reuse threat reports
 |   |   |-- intel.py            # sync shared reports, re-verify, quarantine, cursor
+|   |   |-- policy.py           # local policy validation and ordered gate evaluation
+|   |   |-- mitigation.py       # local mitigation store, approvals, simulated execution, audit outbox
 |   |   |-- identity.py         # seed loading, key generation, atomic storage
 |   |   |-- local_state.py      # SQLite key/value state cache
 |   |   |-- logging_config.py   # UTC logging without credentials
@@ -143,18 +166,21 @@ AegisMesh-Prototype/
 |   |-- pyproject.toml
 |   |-- aegis_backend/
 |   |   |-- api/
-|   |   |   |-- deps.py         # settings, DB session, node authentication
-|   |   |   |-- routes_agent.py # register, heartbeat, identity lookup, detections
+|   |   |   |-- deps.py         # settings, DB session, node + operator authentication
+|   |   |   |-- routes_agent.py # register, heartbeat, policy, identity lookup, detections
 |   |   |   |-- routes_detections.py # GET /api/v1/detections...
 |   |   |   |-- routes_threat_reports.py # submission, shared sync + report reads
+|   |   |   |-- routes_mitigation.py # agent approval requests/reads + audit outbox ingest
+|   |   |   |-- routes_operator.py # operator policy, kill switch, approvals, audit reads
 |   |   |   `-- routes_health.py
 |   |   |-- services/
 |   |   |   |-- audit.py        # append-only event rows
 |   |   |   |-- detections.py   # idempotent ingest, conflict checks, reads
+|   |   |   |-- mitigation.py   # approvals, idempotent audit mirror, reads
 |   |   |   |-- threat_reports.py # verify, persist, reads + shared-report cursor
-|   |   |   `-- nodes.py        # policies, registration, heartbeat, seeding
-|   |   |-- cli.py              # init-db, seed-nodes, list-nodes, list-detections, list-reports
-|   |   |-- models.py           # Node, Event, Detection, ThreatReport
+|   |   |   `-- nodes.py        # policies, kill switch, registration, heartbeat, seeding
+|   |   |-- cli.py              # init-db, seed/list/read commands + policy, approvals, audit
+|   |   |-- models.py           # Node, Event, Detection, ThreatReport, MitigationApproval, MitigationAuditEvent
 |   |   `-- ...
 |   `-- tests/
 |-- packages/
@@ -163,7 +189,8 @@ AegisMesh-Prototype/
 |       |   |-- canonical.py    # deterministic canonical JSON (stdlib only)
 |       |   |-- crypto.py       # Ed25519 key, signing and verification helpers
 |       |   |-- threat_reports.py # shared hash/sign/verify for report payloads
-|       |   `-- models.py       # FlowRecord, DetectionReport, ThreatReport contracts
+|       |   |-- mitigation.py   # policy/kill-switch/approval/audit and simulated-action contracts
+|       |   `-- models.py       # FlowRecord, DetectionReport, ThreatReport, PolicySnapshot contracts
 |       `-- tests/
 |-- samples/pcap/               # deterministic SYNTHETIC demo captures
 |-- scripts/
@@ -403,6 +430,160 @@ database, `runtime/agents/<name>/intel.sqlite3` (`received_intelligence`,
 Exit codes: `0` success (possibly with quarantined records), `1` authentication,
 protocol or incomplete-sync error, `2` transient backend failure or registration
 problem; on exit `2` the durable cursor is not advanced.
+
+### Policy-driven simulated mitigation (M6)
+
+M6 turns verified local intelligence and per-node policy into **simulated**
+mitigation. A simulated block is an auditable SQLite record only; no code path
+invokes a firewall, subprocess, OS network command or host configuration
+change.
+
+#### Operator authentication
+
+Backend operator routes require a shared bearer token configured through
+`AEGIS_OPERATOR_TOKEN` (see `.env.example`). When it is unset the operator API
+fails closed with `503 operator_auth_not_configured`; a missing/wrong token
+returns `401 invalid_operator_token`. The token is compared in constant time,
+is never stored in the database, responses, audit details or logs, and is
+separate from agent API keys (an agent key is not accepted as an operator
+token). The backend CLI policy/approval/audit commands operate directly on the
+local database and do not require the token.
+
+#### Per-node policy and kill switch
+
+Each node owns its policy (`mode`, `allowlist`, `kill_switch`, `version`).
+Changes use optimistic version checking and write a backend audit `Event`.
+
+```powershell
+# Show and update policy via backend CLI (direct DB access)
+.\.venv\Scripts\python.exe -m aegis_backend.cli show-policy --node node-b
+.\.venv\Scripts\python.exe -m aegis_backend.cli set-policy --node node-b --expected-version 1 --mode auto --allowlist 203.0.113.10/32 203.0.113.50/32
+.\.venv\Scripts\python.exe -m aegis_backend.cli set-policy --node node-a --expected-version 1 --mode off
+.\.venv\Scripts\python.exe -m aegis_backend.cli set-kill-switch --node node-c --expected-version 1 --enable
+.\.venv\Scripts\python.exe -m aegis_backend.cli set-kill-switch --node node-c --expected-version 2 --disable
+
+# Same operations over the authenticated HTTP API
+$headers = @{ Authorization = "Bearer $env:AEGIS_OPERATOR_TOKEN" }
+Invoke-RestMethod -Headers $headers http://127.0.0.1:8000/api/v1/operator/nodes/node-b/policy | Format-List
+Invoke-RestMethod -Method Put -Headers $headers -ContentType application/json `
+  -Uri http://127.0.0.1:8000/api/v1/operator/nodes/node-b/policy `
+  -Body '{"expected_version":1,"allowlist":["203.0.113.10/32","203.0.113.50/32"]}' | Format-List
+Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json `
+  -Uri http://127.0.0.1:8000/api/v1/operator/nodes/node-c/kill-switch `
+  -Body '{"expected_version":1,"enabled":true}' | Format-List
+```
+
+A stale `expected_version` returns `409 policy_version_conflict` with the
+current version. Replaying unchanged values is an idempotent no-op that does not
+increment the version. Allowlist entries are canonicalized CIDRs; changing
+policy or the kill switch increments `policy_version`. An agent must fetch a
+fresh authenticated policy snapshot before evaluating or executing mitigation
+and fails closed if that fetch, validation, or monotonic-version check fails.
+
+#### Evaluate intelligence and simulate permitted blocks
+
+With the backend running, a registered agent, synced intelligence, and an
+operator token configured for approval workflows:
+
+```powershell
+# Register identities first if needed (see above), then submit and sync reports.
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-b
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-c
+
+# Inspect decisions, pending/executed actions, simulated blocks and audit outbox.
+.\.venv\Scripts\python.exe -m aegis_agent show-mitigations --name node-a
+
+# Dry run: fetch fresh policy and persist decisions only (no actions/blocks).
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a --dry-run
+```
+
+One `mitigate` cycle (`run_mitigation_cycle`) performs, in order:
+
+1. Upload/refresh previously pending approval requests and operator decisions
+   (before evaluation, so an explicit approval/rejection is picked up);
+2. Fetch a fresh authenticated policy snapshot (`GET /api/v1/agent/policy`),
+   validate it, and reject stale or conflicting versions;
+3. Re-verify each locally stored `received_intelligence` row and apply the
+   ordered local gates:
+   unverified/non-actionable → kill switch → `off` mode → allowlist →
+   duplicate existing action → `auto` execute / `approval` request;
+4. Execute any previously approved action only if the fresh policy allows it
+   (allowlist/off/kill switch still block execution);
+5. Submit newly created approval requests and drain the local audit outbox to
+   the backend. These post-evaluation syncs are best effort: failures are
+   reported as `approvals.sync_error` / `audit_error` with the local outbox
+   retained for retry and a nonzero exit code.
+
+Decisions are evaluated per `(report_id, policy_version)`. Only locally
+re-verified, actionable `engine=rule`, non-informational intelligence can
+trigger mitigation; tampered, malformed, ML or informational records never do.
+Duplicate indicators are suppressed permanently per
+`(action_type, threat_indicator)` on that node (including pending, approved,
+rejected and already-executed actions) via a `duplicate_action`/`no_action`
+decision, so repeated reports/cycles cannot create duplicate actions or blocks.
+Allowlisted indicators are never blocked. `approval` mode creates a pending
+action and submits an approval request but never executes until an operator
+explicitly approves it; there is no local agent approval command. A rejection
+prevents execution. The kill switch prevents new and already-approved
+executions until disabled.
+
+Local mitigation state lives in `runtime/agents/<name>/mitigation.sqlite3`
+(tables `policy_state`, `policy_decisions`, `mitigation_actions`,
+`simulated_blocks`, `mitigation_events`). Every decision, action state change,
+simulated block and approval verification outcome is persisted locally and
+appended to a retryable audit outbox; the backend idempotently mirrors those
+events by event UUID. `show-mitigations` prints only non-secret local state.
+`mitigate` exit codes: `0` completed and synchronized, `2` transient backend or
+registration failure (including deferred sync pending retry), `1`
+authentication/protocol/policy/rejection or other operational failure.
+
+#### Approvals and audit inspection
+
+```powershell
+# Backend CLI (direct DB access)
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-approvals --node node-c
+.\.venv\Scripts\python.exe -m aegis_backend.cli decide-approval --action-id <action_id> --decision approve --reason "verified by operator"
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-mitigation-audit --node node-c
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-events --action mitigation.approval_decided
+
+# HTTP operator API
+Invoke-RestMethod -Headers $headers "http://127.0.0.1:8000/api/v1/operator/mitigation/approvals?node=node-c" | Format-List
+Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json `
+  -Uri http://127.0.0.1:8000/api/v1/operator/mitigation/approvals/<action_id>/decision `
+  -Body '{"decision":"approve","reason":"verified by operator"}' | Format-List
+Invoke-RestMethod -Headers $headers "http://127.0.0.1:8000/api/v1/operator/mitigation/audit?node=node-c" | Format-List
+```
+
+Approval requests and audit uploads are idempotent by `action_id` /
+`event_id`: an exact retry returns `200 duplicate=true`; reusing an ID with
+different content returns `409` (`approval_request_conflict`,
+`mitigation_event_conflict`). Re-deciding an already decided approval with the
+same decision is idempotent; a different decision returns
+`409 approval_already_decided`. Agents can read only their own approvals and
+events; operator reads are global with optional `node`/`status`/`action` and
+`limit` filters.
+
+#### M6 API summary
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /api/v1/agent/policy` | node bearer key | Fresh `PolicySnapshot` for the authenticated node |
+| `POST /api/v1/agent/mitigation/approval-requests` | node bearer key | Create an idempotent approval request for the node |
+| `GET /api/v1/agent/mitigation/approvals` | node bearer key | Read only the node's own approval records |
+| `POST /api/v1/agent/mitigation/events` | node bearer key | Idempotent audit-outbox upload |
+| `GET /api/v1/agent/mitigation/events` | node bearer key | Read only the node's own uploaded audit events |
+| `GET /api/v1/operator/nodes/{name}/policy` | operator token | Read node policy |
+| `PUT /api/v1/operator/nodes/{name}/policy` | operator token | Update mode/allowlist/kill switch with `expected_version` |
+| `POST /api/v1/operator/nodes/{name}/kill-switch` | operator token | Enable/disable kill switch with `expected_version` |
+| `GET /api/v1/operator/mitigation/approvals` | operator token | List approvals (`node`, `status`, `limit`) |
+| `POST /api/v1/operator/mitigation/approvals/{action_id}/decision` | operator token | Approve or reject one pending action |
+| `GET /api/v1/operator/mitigation/audit` | operator token | List mirrored agent mitigation audit events |
+
+Backend tables added with `create_all()`: `mitigation_approvals` and
+`mitigation_audit_events` (in addition to the existing policy columns on
+`nodes`). No existing column is altered and the backend never executes or
+evaluates another agent's mitigation decision.
 
 ### Evaluate rule and ML behaviour on the synthetic samples
 
@@ -701,9 +882,9 @@ protocol errors abort synchronization.
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Current result: **143 passed** (contracts 41, backend 37, agent 65; the
-pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84 and the pre-M5
-baseline was 119 tests). Coverage includes:
+Current result: **169 passed** (contracts 46, backend 43, agent 80; the
+pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84, the pre-M5
+baseline was 119 and the pre-M6 baseline was 143 tests). Coverage includes:
 
 - Detection contracts: ML/rule disposition validation, ML feature schema,
   forbidden confidence field.
@@ -759,6 +940,23 @@ baseline was 119 tests). Coverage includes:
   failure, UTC cursor formatting/URL quoting, CLI parser/show/secret omission,
   sync exit codes (`0`/`1`/`2`), and a real-backend three-agent end-to-end flow
   covering self-exclusion, persisted cursors, reopen/idempotency and catch-up.
+- M6 contracts (5 tests): strict policy snapshot/update, kill-switch, approval,
+  audit-event and simulated-action contracts, CIDR canonicalization/dedup and
+  validation of forbidden/invalid fields.
+- M6 backend (6 tests): operator token fail-closed auth (`503` unset, `401`
+  missing/wrong, agent key rejected), policy version conflicts/idempotent
+  updates/audit events, kill switch, approval request idempotency/conflict and
+  single-decision semantics, audit mirror idempotency/ownership conflict, and
+  node-scoped vs operator-scoped reads.
+- M6 agent (15 tests): pure gate precedence, durable policy cache
+  staleness/conflict/corruption handling, fresh authenticated policy fetch and
+  fail-closed behavior, `auto` simulated block/audit/dedupe/restart, `approval`
+  lifecycle/approval/rejection, kill switch, allowlist, post-restart
+  persistence, dry-run and re-evaluation, unverified/tampered/ML/malformed
+  intelligence exclusion, audit outbox retry/idempotent replay, approval
+  sync/binding verification failures, runtime policy-cache rejection, CLI exit
+  codes and new-identity state cleanup, a real-backend three-agent independent
+  policy flow, and proof that execution never invokes OS/firewall primitives.
 
 Live three-process M3 verification was also run with real Uvicorn and three
 agent processes: all four rules produced detections owned by the expected
@@ -788,6 +986,21 @@ still synced; the backend was stopped and `sync-intel` exited `2` with the
 cursor unchanged, then after restart and a new report both receivers caught up
 from the persisted cursor; and ML/informational detections were never reported
 or accepted as trusted intelligence.
+
+Live M6 verification (`runtime/verify_m6.ps1` against a real Uvicorn backend
+with an isolated runtime directory and real agent CLI processes) passed 112
+checks covering: operator auth fail-closed (missing/wrong token, agent key
+rejected); report submission and independent shared-intel sync by all three
+nodes; authenticated operator policy update (node-b allowlist adds
+`203.0.113.50/32`); independent per-node outcomes (node-b allowlists, node-a
+`auto` auto-blocks, node-c `approval` requests approval and suppresses a
+duplicate report); persisted local decisions/actions/blocks; operator approval;
+kill switch blocking a newly approved execution, then clearing and executing
+exactly once; backend audit mirror completeness and per-node isolation;
+idempotent repeat cycles with no duplicate actions/blocks/audit; backend
+restart preserving policies, approvals, kill-switch state and local state;
+repeat cycles after restart remaining idempotent; and absence of operator token
+or seed API keys from logs/outputs.
 
 ## Why it is built this way
 
@@ -857,14 +1070,29 @@ or accepted as trusted intelligence.
 - There is no admin login, user table or revocation API yet. `Node.revoked_at`
   exists and the backend rejects revoked nodes, but changing it currently needs
   direct database access.
-- Threat reports are now Ed25519-signed (M4). Policies are still seeded fields
-  delivered in the heartbeat response and are not yet signed; policy/command
-  signing belongs to later mitigation work.
+- Threat reports are Ed25519-signed (M4). M6 policy snapshots are **not**
+  digitally signed: the agent trusts the authenticated backend response over
+  its bearer-token transport, plus monotonic version checks against its durable
+  local policy cache. A compromised backend or bearer token could change
+  policy; TLS and per-snapshot backend signing are out of scope for this
+  prototype.
+- Operator HTTP routes use a single shared static bearer token
+  (`AEGIS_OPERATOR_TOKEN`) with a fixed `operator` audit actor. There are no
+  per-operator accounts, roles, token rotation or login UI. Leave the token
+  unset to keep operator routes disabled (`503`); the backend CLI still has
+  direct local database access.
+- **Mitigation is simulated only.** No firewall rule, host configuration,
+  subprocess, socket or real network block is ever created. An M6
+  `simulated_block_ip` record is audit evidence, not network enforcement. M6
+  also keeps mitigation permanently deduplicated per node/action/indicator;
+  there is no unblock/expiry/revocation command, no corroboration or reputation
+  threshold, and no automatic execution on a timer (an operator/agent invokes
+  `mitigate`).
 - No Alembic migrations, no rate limiting, no TLS termination and no
   multi-worker deployment. SQLite writes serialize, which is acceptable for
   local agents. `create_all()` adds new tables (`detections`,
-  `threat_reports`) to an existing runtime database but will not alter existing
-  columns.
+  `threat_reports`, `mitigation_approvals`, `mitigation_audit_events`) to an
+  existing runtime database but will not alter existing columns.
 - The general detection and threat-report read endpoints are unauthenticated in
   this local prototype; submissions, shared-intelligence sync and node identity
   lookup require an agent API key. Anyone who can reach the backend can still
@@ -917,16 +1145,17 @@ or accepted as trusted intelligence.
   `train-ml`; there is no model version registry or drift detection.
 - ML alerts are informational by contract and schema. M4 enforces their
   exclusion from threat reports in the report contract, the agent report
-  pipeline and backend ingestion; M5 receivers also reject ML/informational
-  records as `not_actionable` during verification, and M6+ mitigation consumers
-  must keep reading only verified `received_intelligence` and/or
-  `engine=rule`, `informational=false` detections.
-- **What M5 verification does not prove.** Receivers prove that the stored
+  pipeline and backend ingestion; M5 receivers reject ML/informational records
+  as `not_actionable` during verification; M6 mitigation re-verifies every
+  `received_intelligence` row and refuses unverified/ML/informational input
+  before any policy gate.
+- **What M5/M6 verification does not prove.** Receivers prove that the stored
   report bytes match the origin's registered key and schema and that the report
   is actionable; they do not prove the reported indicator is truly malicious or
   that the origin host is uncompromised. A compromised node can still sign
-  fabricated detections it submitted. There is no corroboration, reputation,
-  age/freshness policy or automatic block in M5.
+  fabricated detections it submitted, and M6 policy will evaluate those as
+  actionable within that node's policy. There is no corroboration, reputation
+  or age/freshness policy.
 - **M5 cursor and quarantine semantics.** Quarantine entries are recorded with
   a reason code and counted in `sync-intel` output; there is no CLI to inspect
   or clear them yet (read `intel.sqlite3` directly). Origin identities are
@@ -935,9 +1164,16 @@ or accepted as trusted intelligence.
   deleted if a key changes later. Shared-report paging relies on backend
   `received_at` ordering, which is stable for SQLite storage but is not a
   distributed snapshot across multiple backend workers.
-- M5 stops at distribution and receiver-side independent verification. There is
-  no simulated blocking, approval UI, kill switch, dashboard or frontend yet,
-  and no firewall is modified.
+- **M6 local/policy semantics.** Mitigation is local-authoritative in each
+  agent's `mitigation.sqlite3`; the backend mirrors audit events and store
+  approvals but never evaluates another agent's policy or executes actions.
+  Audit upload drains up to 500 pending events per cycle and retains failures
+  for retry; deferred approval-sync/audit errors surface in the `mitigate`
+  result and exit code. Approvals are operator-explicit per action and still
+  gated by the fresh policy on execution; binding mismatches or tampered
+  approval records are rejected fail-closed. There is no local agent approval
+  command, no approval/audit retention policy, and no approval UI. M6 also stops
+  before the dashboard/frontend; no real firewall is modified.
 
 ## M5 implementation notes
 
@@ -963,3 +1199,33 @@ or accepted as trusted intelligence.
   `runtime/verify_m5_inspect.py`) runs under gitignored `runtime/` and drives
   real Uvicorn and agent CLI processes through submission, sync, tamper
   quarantine, self-exclusion, downtime/no-cursor-advance and catch-up checks.
+
+## M6 implementation notes
+
+- **Local authority, central mirror.** Each agent owns its local decisions,
+  actions, simulated blocks and audit outbox in `mitigation.sqlite3`. The
+  backend stores only explicit operator approvals and an idempotent audit
+  mirror (`mitigation_approvals`, `mitigation_audit_events`); no agent trusts
+  another agent's decision, and backend approvals never bypass fresh local
+  policy evaluation.
+- **Fail-closed policy handling.** `PolicySnapshot.allowlist` canonicalizes
+  and deduplicates CIDRs and rejects invalid entries; runtime mitigation
+  validates the policy, refuses stale/conflicting versions against the durable
+  local version, rejects corrupt caches, and requires a fresh authenticated
+  fetch before evaluation or execution. A new agent identity clears inherited
+  `state.sqlite3`, `intel.sqlite3` and `mitigation.sqlite3` files.
+- **One safe action type.** `simulated_block_ip` is the only action type. The
+  local executor only writes a `simulated_blocks` row with `simulated=true`
+  (and updates action state/audit); tests monkeypatch outbound OS/subprocess
+  primitives to prove no firewall/host command is invoked.
+- **Audit outbox and idempotency.** Every local transition appends a
+  structured audit event (including decision outcomes, approval submit/sync
+  outcomes, execution, kill-switch/allowlist blocks and verification failures)
+  with a UUID. Upload marks local events `uploaded_at` only after backend
+  ingestion; exact replays return `200 duplicate=true` and conflicting ID reuse
+  returns `409`.
+- **Live verification harness.** `runtime/verify_m6.ps1` runs under an
+  isolated, gitignored `runtime/m6_live/` directory and drives real Uvicorn and
+  agent CLI processes through all three policy modes, approval, kill switch,
+  audit mirror, restart persistence, idempotent repeats and secret-redaction
+  checks without touching the preserved default `runtime/` state.

@@ -11,19 +11,44 @@ Usage from the repository root:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from aegis_backend.config import Settings, get_settings
 from aegis_backend.db import create_db_engine, create_session_factory, init_db
-from aegis_backend.models import Node
+from aegis_backend.errors import APIError
+from aegis_backend.models import Event, Node
 from aegis_backend.services.detections import list_detections
-from aegis_backend.services.nodes import node_status, seed_demo_nodes
+from aegis_backend.services.mitigation import (
+    approval_decision_response,
+    decide_approval,
+    list_approval_records,
+    list_mitigation_events,
+)
+from aegis_backend.services.nodes import (
+    get_node_public_identity,
+    node_status,
+    policy_snapshot,
+    seed_demo_nodes,
+    set_node_kill_switch,
+    update_node_policy,
+)
 from aegis_backend.services.threat_reports import list_threat_reports
+from aegis_backend.time_utils import as_utc
+from aegis_contracts import (
+    ApprovalDecision,
+    ApprovalDecisionRequest,
+    ApprovalStatus,
+    KillSwitchRequest,
+    PolicyMode,
+    PolicyUpdateRequest,
+)
 
 
 def _open_session(settings: Settings) -> tuple[Engine, Session]:
@@ -167,6 +192,168 @@ def _cmd_list_reports(settings: Settings, args: argparse.Namespace) -> int:
         engine.dispose()
 
 
+def _print_json(data: object) -> None:
+    print(json.dumps(data, indent=2, sort_keys=True, default=str))
+
+
+def _cmd_show_policy(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        node = get_node_public_identity(session, args.node)
+        _print_json(policy_snapshot(node).model_dump(mode="json"))
+        return 0
+    except APIError as exc:
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_set_policy(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        node = get_node_public_identity(session, args.node)
+        try:
+            payload = PolicyUpdateRequest(
+                expected_version=args.expected_version,
+                mode=PolicyMode(args.mode) if args.mode is not None else None,
+                allowlist=(list(args.allowlist) if args.allowlist is not None else None),
+                kill_switch=(
+                    None if args.kill_switch is None else args.kill_switch == "on"
+                ),
+            )
+        except ValidationError as exc:
+            print(f"invalid policy update: {exc}", file=sys.stderr)
+            return 2
+        snapshot, changed = update_node_policy(
+            session, node, payload, actor_id=args.actor
+        )
+        session.commit()
+        _print_json({**snapshot.model_dump(mode="json"), "changed": changed})
+        return 0
+    except APIError as exc:
+        session.rollback()
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_set_kill_switch(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        node = get_node_public_identity(session, args.node)
+        payload = KillSwitchRequest(
+            expected_version=args.expected_version,
+            enabled=bool(args.enable),
+        )
+        snapshot, changed = set_node_kill_switch(
+            session, node, payload, actor_id=args.actor
+        )
+        session.commit()
+        _print_json({**snapshot.model_dump(mode="json"), "changed": changed})
+        return 0
+    except APIError as exc:
+        session.rollback()
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_list_approvals(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        records = list_approval_records(
+            session,
+            node_name=args.node,
+            status=ApprovalStatus(args.status) if args.status else None,
+            limit=args.limit,
+        )
+        _print_json([record.model_dump(mode="json") for record in records])
+        return 0
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_decide_approval(settings: Settings, args: argparse.Namespace) -> int:
+    try:
+        action_id = UUID(args.action_id)
+    except ValueError:
+        print(f"invalid --action-id UUID: {args.action_id}", file=sys.stderr)
+        return 2
+    engine, session = _open_session(settings)
+    try:
+        payload = ApprovalDecisionRequest(
+            decision=ApprovalDecision(args.decision), reason=args.reason
+        )
+        row, changed = decide_approval(
+            session, action_id, payload, actor_id=args.actor
+        )
+        session.commit()
+        response = approval_decision_response(session, row, duplicate=not changed)
+        _print_json(response.model_dump(mode="json"))
+        return 0
+    except APIError as exc:
+        session.rollback()
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_list_mitigation_audit(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        records = list_mitigation_events(
+            session,
+            node_name=args.node,
+            action=args.action,
+            limit=args.limit,
+        )
+        _print_json([record.model_dump(mode="json") for record in records])
+        return 0
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_list_events(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        statement = select(Event)
+        if args.action:
+            statement = statement.where(Event.action == args.action)
+        statement = statement.order_by(Event.occurred_at.asc(), Event.id.asc()).limit(
+            max(1, min(args.limit, 500))
+        )
+        events = list(session.scalars(statement))
+        _print_json(
+            [
+                {
+                    "id": event.id,
+                    "occurred_at": as_utc(event.occurred_at).isoformat(),
+                    "actor_type": event.actor_type,
+                    "actor_id": event.actor_id,
+                    "action": event.action,
+                    "entity_type": event.entity_type,
+                    "entity_id": event.entity_id,
+                    "details": dict(event.details or {}),
+                }
+                for event in events
+            ]
+        )
+        return 0
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aegis-backend-cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -194,6 +381,72 @@ def build_parser() -> argparse.ArgumentParser:
         "--indicator", help="Only show reports for this threat indicator IP."
     )
     reports_parser.add_argument("--limit", type=int, default=100, help="Maximum rows (1-500).")
+
+    policy_parser = subparsers.add_parser(
+        "show-policy", help="Show one node's current policy snapshot as JSON."
+    )
+    policy_parser.add_argument("--node", required=True, help="Node name, e.g. node-a.")
+
+    set_policy_parser = subparsers.add_parser(
+        "set-policy", help="Update one node's policy with optimistic version checking."
+    )
+    set_policy_parser.add_argument("--node", required=True)
+    set_policy_parser.add_argument("--expected-version", type=int, required=True)
+    set_policy_parser.add_argument("--mode", choices=["off", "approval", "auto"])
+    set_policy_parser.add_argument(
+        "--allowlist",
+        nargs="*",
+        help="Space-separated CIDRs (pass flag with no values to clear).",
+    )
+    set_policy_parser.add_argument(
+        "--kill-switch",
+        choices=["on", "off"],
+        help="Set the kill switch while applying the policy update.",
+    )
+    set_policy_parser.add_argument(
+        "--actor", default="operator", help="Audit actor id written to events."
+    )
+
+    kill_parser = subparsers.add_parser(
+        "set-kill-switch", help="Enable or disable one node's emergency kill switch."
+    )
+    kill_parser.add_argument("--node", required=True)
+    kill_parser.add_argument("--expected-version", type=int, required=True)
+    kill_group = kill_parser.add_mutually_exclusive_group(required=True)
+    kill_group.add_argument("--enable", action="store_true")
+    kill_group.add_argument("--disable", action="store_true")
+    kill_parser.add_argument("--actor", default="operator")
+
+    approvals_parser = subparsers.add_parser(
+        "list-approvals", help="Show mitigation approval requests as JSON."
+    )
+    approvals_parser.add_argument("--node", help="Filter by node name.")
+    approvals_parser.add_argument(
+        "--status", choices=["pending", "approved", "rejected"]
+    )
+    approvals_parser.add_argument("--limit", type=int, default=500)
+
+    decide_parser = subparsers.add_parser(
+        "decide-approval", help="Approve or reject one pending simulated action."
+    )
+    decide_parser.add_argument("--action-id", required=True)
+    decide_parser.add_argument("--decision", choices=["approve", "reject"], required=True)
+    decide_parser.add_argument("--reason")
+    decide_parser.add_argument("--actor", default="operator")
+
+    audit_parser = subparsers.add_parser(
+        "list-mitigation-audit",
+        help="Show mirrored agent mitigation audit events as JSON.",
+    )
+    audit_parser.add_argument("--node", help="Filter by node name.")
+    audit_parser.add_argument("--action", help="Filter by audit action.")
+    audit_parser.add_argument("--limit", type=int, default=500)
+
+    events_parser = subparsers.add_parser(
+        "list-events", help="Show backend audit events (policy/approval/etc.) as JSON."
+    )
+    events_parser.add_argument("--action", help="Filter by audit action.")
+    events_parser.add_argument("--limit", type=int, default=100)
     return parser
 
 
@@ -210,6 +463,20 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_list_detections(settings, args)
     if args.command == "list-reports":
         return _cmd_list_reports(settings, args)
+    if args.command == "show-policy":
+        return _cmd_show_policy(settings, args)
+    if args.command == "set-policy":
+        return _cmd_set_policy(settings, args)
+    if args.command == "set-kill-switch":
+        return _cmd_set_kill_switch(settings, args)
+    if args.command == "list-approvals":
+        return _cmd_list_approvals(settings, args)
+    if args.command == "decide-approval":
+        return _cmd_decide_approval(settings, args)
+    if args.command == "list-mitigation-audit":
+        return _cmd_list_mitigation_audit(settings, args)
+    if args.command == "list-events":
+        return _cmd_list_events(settings, args)
     return 2
 
 

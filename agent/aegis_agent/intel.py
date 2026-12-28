@@ -224,6 +224,26 @@ class IntelStore:
         ).fetchone()
         return row is not None
 
+    def _verified_rows(self, where: str = "", params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
+        cursor = self._connection.execute(
+            f"SELECT * FROM received_intelligence {where}", params
+        )
+        columns = [description[0] for description in cursor.description or []]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+    def list_verified(self) -> list[dict[str, Any]]:
+        """Return all locally trusted, independently verified reports."""
+
+        return self._verified_rows(
+            "ORDER BY verified_at ASC, report_id ASC"
+        )
+
+    def get_verified(self, report_id: UUID) -> dict[str, Any] | None:
+        """Return one locally trusted report row, or None if absent."""
+
+        rows = self._verified_rows("WHERE report_id = ?", (str(report_id),))
+        return rows[0] if rows else None
+
     def record_rejection(self, report_id: UUID, reason_code: str, details: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self._connection:

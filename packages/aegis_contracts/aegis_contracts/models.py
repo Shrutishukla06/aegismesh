@@ -27,6 +27,31 @@ class PolicyMode(str, Enum):
     AUTO = "auto"
 
 
+def canonicalize_cidr(value: str) -> str:
+    """Validate one IPv4/IPv6 CIDR entry and return its canonical form."""
+
+    if not isinstance(value, str):
+        raise ValueError("Allowlist entries must be CIDR strings.")
+    candidate = value.strip()
+    if not candidate:
+        raise ValueError("Allowlist entries must not be empty.")
+    try:
+        network = ipaddress.ip_network(candidate, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"Allowlist entry is not a valid IPv4/IPv6 CIDR: {value!r}") from exc
+    return str(network)
+
+
+def canonicalize_allowlist(values: list[str]) -> list[str]:
+    """Validate, canonicalize and deduplicate allowlist entries deterministically."""
+
+    if not isinstance(values, list):
+        raise ValueError("allowlist must be a list of CIDR strings.")
+    canonical = [canonicalize_cidr(value) for value in values]
+    unique = sorted(set(canonical), key=lambda item: (item.count(":"), item))
+    return unique
+
+
 class PolicySnapshot(BaseModel):
     """Current per-node policy returned to an authenticated agent."""
 
@@ -36,6 +61,11 @@ class PolicySnapshot(BaseModel):
     allowlist: list[str] = Field(default_factory=list)
     kill_switch: bool = False
     version: int = Field(ge=1)
+
+    @field_validator("allowlist")
+    @classmethod
+    def _canonical_allowlist(cls, value: list[str]) -> list[str]:
+        return canonicalize_allowlist(value)
 
 
 class AgentRegisterRequest(BaseModel):

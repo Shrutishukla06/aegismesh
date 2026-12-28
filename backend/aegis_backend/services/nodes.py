@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -23,8 +24,10 @@ from aegis_backend.time_utils import as_utc, utcnow
 from aegis_contracts import (
     AgentRegisterRequest,
     HeartbeatRequest,
+    KillSwitchRequest,
     PolicyMode,
     PolicySnapshot,
+    PolicyUpdateRequest,
     decode_public_key,
     encode_public_key,
     public_key_fingerprint,
@@ -65,6 +68,129 @@ def policy_snapshot(node: Node) -> PolicySnapshot:
         kill_switch=bool(node.kill_switch),
         version=node.policy_version,
     )
+
+
+def update_node_policy(
+    session: Session,
+    node: Node,
+    payload: PolicyUpdateRequest,
+    *,
+    actor_id: str = "operator",
+) -> tuple[PolicySnapshot, bool]:
+    """Apply one optimistically concurrent policy update and audit it atomically.
+
+    Returns ``(snapshot, changed)``. A version mismatch or invalid result is
+    rejected before any field is mutated. Replaying the same values with the
+    current version is a read-only no-op.
+    """
+
+    current = policy_snapshot(node)
+    if payload.expected_version != current.version:
+        raise APIError(
+            409,
+            "policy_version_conflict",
+            "Policy version does not match the current version.",
+            details={"current_version": current.version},
+        )
+
+    target_mode = payload.mode if payload.mode is not None else current.mode
+    target_allowlist = (
+        payload.allowlist if payload.allowlist is not None else list(current.allowlist)
+    )
+    target_kill_switch = (
+        payload.kill_switch if payload.kill_switch is not None else current.kill_switch
+    )
+    try:
+        validated = PolicySnapshot(
+            mode=target_mode,
+            allowlist=target_allowlist,
+            kill_switch=target_kill_switch,
+            version=current.version,
+        )
+    except ValidationError as exc:
+        raise APIError(
+            422,
+            "invalid_policy",
+            "The requested policy update is invalid.",
+        ) from exc
+
+    if (
+        validated.mode == current.mode
+        and validated.allowlist == current.allowlist
+        and validated.kill_switch == current.kill_switch
+    ):
+        return current, False
+
+    node.mode = validated.mode.value
+    node.allowlist_json = list(validated.allowlist)
+    node.kill_switch = validated.kill_switch
+    node.policy_version = current.version + 1
+    record_event(
+        session,
+        actor_type="operator",
+        actor_id=actor_id[:64],
+        action="node.policy_updated",
+        entity_type="node",
+        entity_id=str(node.id),
+        details={
+            "node_name": node.name,
+            "previous_version": current.version,
+            "version": node.policy_version,
+            "previous_mode": current.mode.value,
+            "mode": validated.mode.value,
+            "previous_allowlist": list(current.allowlist),
+            "allowlist": list(validated.allowlist),
+            "previous_kill_switch": current.kill_switch,
+            "kill_switch": validated.kill_switch,
+        },
+    )
+    session.flush()
+    return policy_snapshot(node), True
+
+
+def set_node_kill_switch(
+    session: Session,
+    node: Node,
+    payload: KillSwitchRequest,
+    *,
+    actor_id: str = "operator",
+) -> tuple[PolicySnapshot, bool]:
+    """Enable or disable the emergency kill switch as a versioned audited change."""
+
+    current = policy_snapshot(node)
+    if payload.expected_version != current.version:
+        raise APIError(
+            409,
+            "policy_version_conflict",
+            "Policy version does not match the current version.",
+            details={"current_version": current.version},
+        )
+    if payload.enabled == current.kill_switch:
+        return current, False
+
+    node.kill_switch = payload.enabled
+    node.policy_version = current.version + 1
+    record_event(
+        session,
+        actor_type="operator",
+        actor_id=actor_id[:64],
+        action=(
+            "node.kill_switch_enabled"
+            if payload.enabled
+            else "node.kill_switch_disabled"
+        ),
+        entity_type="node",
+        entity_id=str(node.id),
+        details={
+            "node_name": node.name,
+            "previous_version": current.version,
+            "version": node.policy_version,
+            "previous_kill_switch": current.kill_switch,
+            "kill_switch": payload.enabled,
+        },
+    )
+    session.flush()
+    return policy_snapshot(node), True
 
 
 def get_node_public_identity(session: Session, name: str) -> Node:

@@ -24,6 +24,7 @@ def backend(tmp_path: Path) -> Iterator[tuple[TestClient, Settings, dict[str, di
         heartbeat_interval_seconds=3,
         offline_after_seconds=15,
         log_level="WARNING",
+        operator_token="test-operator-token",
     )
     app = create_app(settings)
     with TestClient(app) as client:

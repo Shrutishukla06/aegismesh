@@ -85,6 +85,22 @@ class AgentRuntime:
             self.identity.registered_at = None
         save_identity(self.identity_path, self.identity)
 
+    def _cache_policy(self, policy, *, source: str) -> None:
+        """Persist the policy in the durable monotonic mitigation cache."""
+
+        from aegis_agent.mitigation import cache_policy_snapshot_at
+        from aegis_agent.policy import PolicyError
+
+        try:
+            cache_policy_snapshot_at(
+                self.identity_path.parent / "mitigation.sqlite3",
+                self.identity.node_id,
+                policy,
+                source=source,
+            )
+        except PolicyError as exc:
+            raise AgentFatalError(f"Policy cache rejected backend policy: {exc}") from exc
+
     def register_once(self) -> AgentRegisterResponse:
         payload = AgentRegisterRequest(
             public_key=self.identity.public_key,
@@ -110,6 +126,8 @@ class AgentRuntime:
             raise AgentFatalError("Backend returned a different node name; refusing to continue.")
         if response.key_fingerprint != self.identity.key_fingerprint:
             raise AgentFatalError("Backend key fingerprint does not match the local key.")
+
+        self._cache_policy(response.policy, source="registration")
 
         registered_at = self._clock().isoformat()
         self.identity.registered = True
@@ -151,6 +169,8 @@ class AgentRuntime:
 
         if response.node_id != self.identity.node_id:
             raise AgentFatalError("Heartbeat response node_id does not match the local identity.")
+
+        self._cache_policy(response.policy, source="heartbeat")
 
         received_at = self._clock().isoformat()
         self.state.set_json("cached_policy", response.policy.model_dump(mode="json"))
