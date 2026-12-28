@@ -287,21 +287,31 @@ def fetch_shared_threat_reports(
 
     The receiver's own reports are always excluded server-side. The cursor is
     the complete ordering key ``(received_at, id)``; callers pass the last
-    record's values to continue without skipping or duplicating rows.
+    record's values to continue without skipping or duplicating rows. Both
+    cursor parts must be supplied together, and ``after_received_at`` is
+    normalized to UTC before comparison (naive values are treated as UTC,
+    matching how timestamps are stored).
     """
+
+    if (after_received_at is None) != (after_id is None):
+        raise APIError(
+            422,
+            "invalid_cursor",
+            "after_received_at and after_id must be provided together.",
+        )
 
     bounded_limit = max(1, min(limit, 500))
     statement: Select = select(ThreatReport).where(ThreatReport.node_id != receiver.id)
     if after_received_at is not None and after_id is not None:
+        cursor_received_at = as_utc(after_received_at)
         statement = statement.where(
-            (ThreatReport.received_at > after_received_at)
-            | ((ThreatReport.received_at == after_received_at) & (ThreatReport.id > after_id))
+            (ThreatReport.received_at > cursor_received_at)
+            | (
+                (ThreatReport.received_at == cursor_received_at)
+                & (ThreatReport.id > after_id)
+            )
         )
     statement = statement.order_by(ThreatReport.received_at.asc(), ThreatReport.id.asc()).limit(
         bounded_limit
     )
     return [threat_report_record(row) for row in session.scalars(statement)]
-    row = session.get(ThreatReport, report_id)
-    if row is None:
-        raise APIError(404, "threat_report_not_found", "Threat report was not found.")
-    return threat_report_record(row)

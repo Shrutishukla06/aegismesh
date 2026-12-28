@@ -72,12 +72,6 @@ def get_node_public_identity(session: Session, name: str) -> Node:
     if node is None:
         raise APIError(404, "node_not_found", "The requested node was not found.")
     return node
-    return PolicySnapshot(
-        mode=PolicyMode(node.mode),
-        allowlist=list(node.allowlist_json or []),
-        kill_switch=bool(node.kill_switch),
-        version=node.policy_version,
-    )
 
 
 def node_status(node: Node, offline_after_seconds: int, now: datetime | None = None) -> str:

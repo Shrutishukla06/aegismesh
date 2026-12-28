@@ -1,40 +1,137 @@
-"""Local threat-intelligence synchronization and independent verification."""
+"""Local threat-intelligence synchronization and independent verification.
+
+Receiving agents treat shared reports as untrusted input. Every record is
+re-verified against the origin node's registered public key before it may
+enter the trusted ``received_intelligence`` table. Permanently invalid records
+are quarantined in ``rejected_reports`` so they cannot block the sync cursor;
+transient backend failures abort synchronization without advancing the
+durable cursor.
+"""
 
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from aegis_agent.client import (
+    BackendClient,
+    BackendHTTPError,
+    BackendProtocolError,
+)
+from aegis_agent.identity import AgentIdentity
+from aegis_agent.reports import signed_report_from_record
 from aegis_contracts import (
+    ML_ANOMALY_RULE_ID,
+    THREAT_REPORT_SCHEMA_VERSION,
+    DetectionEngine,
     DetectionSeverity,
     NodePublicIdentity,
-    SignedThreatReport,
     ThreatReportRecord,
-    canonical_threat_payload_bytes,
     decode_public_key,
+    hash_matches,
     public_key_fingerprint,
-    verify_bytes,
+    signature_matches,
 )
-from aegis_agent.reports import is_actionable_detection, signed_report_from_record
 
 
 INTEL_DB_NAME = "intel.sqlite3"
+DEFAULT_PAGE_SIZE = 100
 
 
 def intel_db_path(state_root: Path, name: str) -> Path:
     return state_root / name / INTEL_DB_NAME
 
 
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+class _ReportEnvelope(BaseModel):
+    """Minimum cursor fields required to page past any returned record."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    report_id: UUID
+    received_at: datetime
+
+
+def parse_report_envelope(raw: object) -> tuple[UUID, datetime]:
+    """Return ``(report_id, received_at_utc)`` for cursor progression.
+
+    Raises :class:`BackendProtocolError` when the backend returns an item that
+    cannot be positioned in the ``(received_at, id)`` ordering: without these
+    fields the agent cannot safely advance its durable cursor.
+    """
+
+    if not isinstance(raw, dict):
+        raise BackendProtocolError(
+            "Backend shared report item is not a JSON object; cursor cannot advance."
+        )
+    try:
+        envelope = _ReportEnvelope.model_validate(raw)
+    except ValidationError as exc:
+        raise BackendProtocolError(
+            "Backend shared report item lacks a valid (report_id, received_at) "
+            "cursor envelope."
+        ) from exc
+    return envelope.report_id, _utc(envelope.received_at)
+
+
+def parse_report_record(raw: object) -> tuple[ThreatReportRecord | None, str, str]:
+    """Validate one raw shared item against the signed threat report contract.
+
+    Returns ``(record, reason_code, details)``. ``record`` is ``None`` when the
+    item is permanently invalid and must be quarantined. ML and informational
+    findings are never actionable and are classified as such even though the
+    strict signed-report contract also rejects them.
+    """
+
+    if isinstance(raw, dict):
+        if (
+            raw.get("engine") == DetectionEngine.ML.value
+            or raw.get("severity") == DetectionSeverity.INFO.value
+            or raw.get("rule_id") == ML_ANOMALY_RULE_ID
+        ):
+            return (
+                None,
+                "not_actionable",
+                "ML anomaly and informational reports are not actionable intelligence.",
+            )
+    try:
+        return ThreatReportRecord.model_validate(raw), "", ""
+    except ValidationError as exc:
+        summary = "; ".join(
+            f"{'.'.join(str(part) for part in error.get('loc', ()))}: "
+            f"{error.get('msg', 'invalid')}"
+            for error in exc.errors()[:3]
+        )
+        return (
+            None,
+            "schema_invalid",
+            f"Report does not match the signed threat report contract: {summary}"[:500],
+        )
+
+
 class IntelStore:
+    """Durable per-agent storage for received, rejected and cursor state."""
+
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = path
         self._connection = sqlite3.connect(path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:  # pragma: no cover - Windows does not map POSIX mode bits
+            pass
         with self._connection:
             self._connection.executescript(
                 """
@@ -72,7 +169,13 @@ class IntelStore:
                 """
             )
 
-    def get_cursor(self) -> tuple[datetime | None, str | None]:
+    def get_cursor(self) -> tuple[datetime | None, UUID | None]:
+        """Return the persisted ``(received_at, report_id)`` cursor.
+
+        A malformed cursor is treated as absent: replaying from the start is
+        idempotent because verified and rejected reports are tracked by id.
+        """
+
         row = self._connection.execute(
             "SELECT value FROM sync_state WHERE key = ?", ("cursor",)
         ).fetchone()
@@ -80,17 +183,23 @@ class IntelStore:
             return None, None
         try:
             data = json.loads(row[0])
+            if not isinstance(data, dict):
+                return None, None
+            received_at = data.get("received_at")
+            report_id = data.get("report_id")
+            if not isinstance(received_at, str) or not isinstance(report_id, str):
+                return None, None
+            parsed = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+            return _utc(parsed), UUID(report_id)
         except (TypeError, ValueError):
             return None, None
-        received_at = data.get("received_at")
-        report_id = data.get("report_id")
-        if not isinstance(received_at, str) or not isinstance(report_id, str):
-            return None, None
-        return datetime.fromisoformat(received_at.replace("Z", "+00:00")), report_id
 
     def set_cursor(self, received_at: datetime, report_id: UUID) -> None:
         payload = json.dumps(
-            {"received_at": received_at.astimezone(timezone.utc).isoformat(), "report_id": str(report_id)},
+            {
+                "received_at": _utc(received_at).isoformat(),
+                "report_id": str(report_id),
+            },
             sort_keys=True,
         )
         with self._connection:
@@ -108,12 +217,21 @@ class IntelStore:
         ).fetchone()
         return row is not None
 
+    def is_verified(self, report_id: UUID) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM received_intelligence WHERE report_id = ?",
+            (str(report_id),),
+        ).fetchone()
+        return row is not None
+
     def record_rejection(self, report_id: UUID, reason_code: str, details: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self._connection:
             self._connection.execute(
                 """
-                INSERT INTO rejected_reports (report_id, reason_code, details, rejected_at, retry_count, last_seen_at)
+                INSERT INTO rejected_reports (
+                    report_id, reason_code, details, rejected_at, retry_count, last_seen_at
+                )
                 VALUES (?, ?, ?, ?, 1, ?)
                 ON CONFLICT(report_id) DO UPDATE SET
                     reason_code = excluded.reason_code,
@@ -150,113 +268,235 @@ class IntelStore:
                         record.rule_id,
                         record.severity.value,
                         record.threat_indicator,
-                        record.detected_at.astimezone(timezone.utc).isoformat(),
-                        record.report_created_at.astimezone(timezone.utc).isoformat(),
-                        record.received_at.astimezone(timezone.utc).isoformat(),
+                        _utc(record.detected_at).isoformat(),
+                        _utc(record.report_created_at).isoformat(),
+                        _utc(record.received_at).isoformat(),
                         now,
                         record.model_dump_json(),
                     ),
                 )
             return True
         except sqlite3.IntegrityError:
-            return False
+            # Only an existing report_id is an idempotent duplicate; any other
+            # integrity failure must not be mistaken for success.
+            if self.is_verified(record.report_id):
+                return False
+            raise
 
     def close(self) -> None:
         self._connection.close()
 
 
-def verify_report(record: ThreatReportRecord, origin: NodePublicIdentity) -> tuple[bool, bool, str, str]:
-    """Return (valid, permanent, reason_code, details)."""
-    if origin.public_key is None or origin.key_fingerprint is None or not origin.registered:
-        return False, False, "origin_not_registered", "Origin node is not registered."
+def verify_report(
+    record: ThreatReportRecord, origin: NodePublicIdentity
+) -> tuple[bool, bool, str, str]:
+    """Independently verify one report against the origin's registered key.
+
+    Returns ``(valid, permanent, reason_code, details)``. Every failure is
+    permanent: under the origin's registered identity the record cannot become
+    valid later, so it is quarantined instead of blocking the sync cursor.
+    """
+
+    if not origin.registered or origin.public_key is None or origin.key_fingerprint is None:
+        return (
+            False,
+            True,
+            "origin_not_registered",
+            "Origin node is not registered with a signing key.",
+        )
 
     try:
         public_key = decode_public_key(origin.public_key)
     except ValueError:
-        return False, False, "origin_key_invalid", "Origin node public key is invalid."
+        return (
+            False,
+            True,
+            "origin_key_invalid",
+            "Origin node's registered public key is not a valid Ed25519 key.",
+        )
 
     if origin.key_fingerprint != public_key_fingerprint(public_key):
-        return False, True, "fingerprint_mismatch", "Origin key fingerprint does not match public key."
+        return (
+            False,
+            True,
+            "fingerprint_mismatch",
+            "Origin key fingerprint does not match the registered public key.",
+        )
 
     if origin.node_id != record.origin_node_id or origin.name != record.origin_node_name:
-        return False, True, "origin_identity_mismatch", "Report origin does not match registered node."
-
-    if origin.key_fingerprint != record and False:
-        pass
+        return (
+            False,
+            True,
+            "origin_identity_mismatch",
+            "Report origin does not match the registered node identity.",
+        )
 
     try:
         signed = signed_report_from_record(record)
-    except Exception:
-        return False, True, "schema_invalid", "Report does not match the signed report schema."
+    except ValidationError:
+        return (
+            False,
+            True,
+            "schema_invalid",
+            "Report does not match the signed threat report schema.",
+        )
 
-    canonical = canonical_threat_payload_bytes(signed)
-    expected_hash = hashlib.sha256(canonical).hexdigest()
-    if not hashlib.compare_digest(record.payload_sha256, expected_hash):
-        return False, True, "payload_hash_mismatch", "Report payload hash does not match canonical payload."
+    if not hash_matches(signed):
+        return (
+            False,
+            True,
+            "payload_hash_mismatch",
+            "Report payload hash does not match the canonical unsigned payload.",
+        )
 
-    if not verify_bytes(public_key, canonical, record.signature):
-        return False, True, "invalid_signature", "Report signature is invalid."
+    if not signature_matches(signed, public_key):
+        return (
+            False,
+            True,
+            "invalid_signature",
+            "Report Ed25519 signature is invalid for the origin's registered key.",
+        )
 
-    if record.schema_version != 1 or record.engine != "rule":
-        return False, True, "schema_invalid", "Unsupported report schema or engine."
+    if (
+        signed.schema_version != THREAT_REPORT_SCHEMA_VERSION
+        or signed.engine != DetectionEngine.RULE.value
+    ):
+        return (
+            False,
+            True,
+            "unsupported_schema",
+            "Unsupported report schema version or detection engine.",
+        )
 
-    if record.severity == DetectionSeverity.INFO:
-        return False, True, "not_actionable", "Report is informational and not actionable."
+    if (
+        signed.severity == DetectionSeverity.INFO
+        or signed.rule_id == ML_ANOMALY_RULE_ID
+    ):
+        return (
+            False,
+            True,
+            "not_actionable",
+            "Only actionable rule-based threat reports may become trusted intelligence.",
+        )
 
-    if record.rule_id == "isolation_forest_anomaly":
-        return False, True, "not_actionable", "ML anomaly reports are not actionable."
-
-    # Reuse agent-side actionable concept indirectly: ensure severity not info.
     return True, True, "verified", "Report independently verified."
 
 
-def sync_intel(identity, client, state_root: Path) -> dict[str, Any]:
-    from aegis_agent.identity import AgentIdentity
+def _fetch_origin(
+    client: BackendClient,
+    cache: dict[str, NodePublicIdentity | None],
+    name: str,
+) -> NodePublicIdentity | None:
+    """Look up an origin through the authenticated backend directory.
 
-    assert isinstance(identity, AgentIdentity)
+    An unknown node (HTTP 404 ``node_not_found``) returns ``None`` so reports
+    referencing it can be quarantined. Transport failures, authentication
+    failures and protocol errors propagate: they say nothing about the report
+    and must abort synchronization without advancing the cursor.
+    """
+
+    if name in cache:
+        return cache[name]
+    try:
+        origin: NodePublicIdentity | None = client.get_node_public_identity(name)
+    except BackendHTTPError as exc:
+        if exc.status_code == 404 and exc.code == "node_not_found":
+            origin = None
+        else:
+            raise
+    cache[name] = origin
+    return origin
+
+
+def sync_intel(
+    identity: AgentIdentity,
+    client: BackendClient,
+    state_root: Path,
+    *,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """Fetch, independently verify and persist shared threat intelligence.
+
+    Each page is processed record-by-record: verified reports enter
+    ``received_intelligence``, permanently invalid reports are quarantined in
+    ``rejected_reports``, and transient or fatal backend failures propagate
+    without advancing the durable cursor so the page is retried later. The
+    cursor is persisted only after the whole page has been handled.
+    """
+
+    if not isinstance(identity, AgentIdentity):
+        raise TypeError("identity must be an AgentIdentity")
+    if page_size < 1:
+        raise ValueError("page_size must be at least 1")
+
     store = IntelStore(intel_db_path(state_root, identity.name))
     try:
         received = 0
         rejected = 0
         pages = 0
+        origins: dict[str, NodePublicIdentity | None] = {}
         while True:
             cursor_received_at, cursor_id = store.get_cursor()
-            from uuid import UUID as _UUID
-
-            after_id = _UUID(cursor_id) if cursor_id else None
-            records = client.list_shared_threat_reports(
+            raw_items = client.list_shared_threat_reports_raw(
                 after_received_at=cursor_received_at,
-                after_id=after_id,
-                limit=100,
+                after_id=cursor_id,
+                limit=page_size,
             )
-            if not records:
+            if not raw_items:
                 break
             pages += 1
-            last_received_at = records[-1].received_at
-            last_id = records[-1].report_id
-            page_ok = True
-            for record in records:
-                if store.is_rejected(record.report_id):
+            last_received_at: datetime | None = None
+            last_id: UUID | None = None
+            for raw in raw_items:
+                envelope_id, envelope_received_at = parse_report_envelope(raw)
+                if last_received_at is not None and last_id is not None:
+                    if (envelope_received_at, envelope_id) <= (last_received_at, last_id):
+                        raise BackendProtocolError(
+                            "Backend shared report page is not in ascending "
+                            "(received_at, id) order."
+                        )
+                elif cursor_received_at is not None and cursor_id is not None:
+                    if (envelope_received_at, envelope_id) <= (cursor_received_at, cursor_id):
+                        raise BackendProtocolError(
+                            "Backend returned a shared report at or before the supplied cursor."
+                        )
+                last_received_at, last_id = envelope_received_at, envelope_id
+
+                if store.is_rejected(envelope_id) or store.is_verified(envelope_id):
                     continue
-                try:
-                    origin = client.get_node_public_identity(record.origin_node_name)
-                except Exception:
-                    page_ok = False
-                    break
-                valid, permanent, reason, details = verify_report(record, origin)
+
+                record, reason, details = parse_report_record(raw)
+                if record is None:
+                    store.record_rejection(envelope_id, reason, details)
+                    rejected += 1
+                    continue
+
+                origin = _fetch_origin(client, origins, record.origin_node_name)
+                if origin is None:
+                    store.record_rejection(
+                        record.report_id,
+                        "origin_not_registered",
+                        "Origin node is not present in the backend public-key directory.",
+                    )
+                    rejected += 1
+                    continue
+
+                valid, _permanent, reason, details = verify_report(record, origin)
                 if valid:
                     if store.store_verified(record, origin):
                         received += 1
-                elif permanent:
+                else:
                     store.record_rejection(record.report_id, reason, details)
                     rejected += 1
-                else:
-                    page_ok = False
-                    break
-            if not page_ok:
-                break
+
+            if last_received_at is None or last_id is None:  # pragma: no cover - page non-empty
+                raise BackendProtocolError("Backend returned an empty shared report page.")
             store.set_cursor(last_received_at, last_id)
-        return {"pages": pages, "received": received, "rejected": rejected}
+        return {
+            "pages": pages,
+            "received": received,
+            "rejected": rejected,
+            "complete": True,
+        }
     finally:
         store.close()
-PY

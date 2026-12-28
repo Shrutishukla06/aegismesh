@@ -489,7 +489,13 @@ def _cmd_sync_intel(args: argparse.Namespace) -> int:
         f"{result['received']} received, {result['rejected']} rejected, "
         f"{result['pages']} page(s) processed"
     )
+    if not result.get("complete", False):
+        logger.error("threat intelligence sync did not complete; cursor not fully advanced")
+        return 1
     return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
     state_root = Path(args.state_root)
     path = identity_path(state_root, args.name)
     try:

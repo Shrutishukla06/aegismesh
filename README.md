@@ -6,7 +6,7 @@ Servers B and C verify it and decide independently whether to simulate a
 block.** This repository is a hackathon build of that idea; it is not a
 production security product.
 
-## Current status: Phase 2 M4 complete (M0-M3 complete; M5+ not started)
+## Current status: Phase 2 M5 complete (M0-M5 complete)
 
 Implemented and verified:
 
@@ -33,10 +33,19 @@ Implemented and verified:
   table, audit events, read endpoints/CLI, and agent `report` CLI. Only
   actionable rule detections can be reported; ML and informational findings are
   excluded in the contract, agent and backend.
+- **M5 threat intelligence sharing:** authenticated cursor-paginated sharing of
+  stored signed threat reports (`GET /api/v1/agent/threat-reports`) with
+  server-side self-exclusion and a durable `(received_at, id)` cursor; public
+  node-identity lookup for origin keys (`GET /api/v1/agent/nodes/{name}/identity`);
+  and an agent `sync-intel` command that independently re-verifies every shared
+  report's schema, canonical hash, Ed25519 signature, origin identity,
+  registered key fingerprint and actionability before storing it locally.
+  Permanently invalid reports are quarantined without blocking the cursor;
+  transient failures leave the cursor unchanged. ML and informational findings
+  can never enter trusted local intelligence.
 
-Not started yet (Phase 2): threat intelligence distribution between nodes (M5),
-simulated mitigation/blocking, approvals, kill switch, dashboard and frontend.
-No firewall is modified anywhere.
+Not started yet (Phase 2): simulated mitigation/blocking, approvals, kill
+switch, dashboard and frontend (M6+). No firewall is modified anywhere.
 
 ## How the pieces fit together
 
@@ -45,16 +54,19 @@ No firewall is modified anywhere.
   | node-a agent      |     | node-b agent      |     | node-c agent      |
   | identity.json     |     | identity.json     |     | identity.json     |
   | state.sqlite3     |     | state.sqlite3     |     | state.sqlite3     |
+  | intel.sqlite3     |     | intel.sqlite3     |     | intel.sqlite3     |
   +---------+---------+     +---------+---------+     +---------+---------+
             |                         |                         |
             |  HTTP/JSON + Bearer API key (loopback dev)       |
-            |  register, heartbeat, detections, signed reports |
+            |  register, heartbeat, detections, signed reports,|
+            |  shared-report sync + origin public-key lookup   |
             +-------------------------+-------------------------+
                                       v
                          +----------------------------------+
                          | FastAPI backend                  |
                          | /api/v1/agent/register           |
                          | /api/v1/agent/heartbeat          |
+                         | /api/v1/agent/nodes/{name}/identity |
                          | /api/v1/agent/detections         |
                          | /api/v1/agent/threat-reports     |
                          | /api/v1/detections               |
@@ -113,14 +125,15 @@ AegisMesh-Prototype/
 |-- agent/
 |   |-- pyproject.toml
 |   |-- aegis_agent/
-|   |   |-- cli.py              # run, replay, train-ml, report, show commands
-|   |   |-- client.py           # authenticated HTTP client (detections, reports)
+|   |   |-- cli.py              # run, replay, train-ml, report, sync-intel, show
+|   |   |-- client.py           # authenticated HTTP client (detections, reports, intel)
 |   |   |-- pcap.py             # offline PCAP/PCAPNG loader, PcapError, stats
 |   |   |-- flows.py            # bidirectional flow extraction + timeouts
 |   |   |-- rules.py            # four explainable rule detectors
 |   |   |-- ml.py               # Isolation Forest training, metadata, inference
 |   |   |-- replay.py           # analyze PCAP -> rules + ML -> submit
 |   |   |-- reports.py          # build, hash, sign and reuse threat reports
+|   |   |-- intel.py            # sync shared reports, re-verify, quarantine, cursor
 |   |   |-- identity.py         # seed loading, key generation, atomic storage
 |   |   |-- local_state.py      # SQLite key/value state cache
 |   |   |-- logging_config.py   # UTC logging without credentials
@@ -131,14 +144,14 @@ AegisMesh-Prototype/
 |   |-- aegis_backend/
 |   |   |-- api/
 |   |   |   |-- deps.py         # settings, DB session, node authentication
-|   |   |   |-- routes_agent.py # register, heartbeat, detection ingestion
+|   |   |   |-- routes_agent.py # register, heartbeat, identity lookup, detections
 |   |   |   |-- routes_detections.py # GET /api/v1/detections...
-|   |   |   |-- routes_threat_reports.py # signed submission + report reads
+|   |   |   |-- routes_threat_reports.py # submission, shared sync + report reads
 |   |   |   `-- routes_health.py
 |   |   |-- services/
 |   |   |   |-- audit.py        # append-only event rows
 |   |   |   |-- detections.py   # idempotent ingest, conflict checks, reads
-|   |   |   |-- threat_reports.py # verify, deduplicate, persist, read reports
+|   |   |   |-- threat_reports.py # verify, persist, reads + shared-report cursor
 |   |   |   `-- nodes.py        # policies, registration, heartbeat, seeding
 |   |   |-- cli.py              # init-db, seed-nodes, list-nodes, list-detections, list-reports
 |   |   |-- models.py           # Node, Event, Detection, ThreatReport
@@ -363,6 +376,33 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/threat-reports/<report_id>" | Fo
 node's stored name), `detection_id`, `threat_indicator` (an IP address,
 canonicalized for IPv6) and `limit` (default 100, max 500). Reports are
 returned newest first.
+
+### Sync shared threat intelligence (M5)
+
+With the backend running and the node identities registered (after the
+three `run` commands or after `replay`/`report` has registered them):
+
+```powershell
+# Fetch, independently verify and store reports authored by other nodes.
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-b
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-c
+
+# node-a never receives its own reports (excluded server-side).
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-a
+```
+
+Typical output:
+
+```text
+Threat intelligence for node-b: 1 received, 0 rejected, 1 page(s) processed
+```
+
+Verified reports and quarantined rejections are stored in a separate local
+database, `runtime/agents/<name>/intel.sqlite3` (`received_intelligence`,
+`rejected_reports`, `sync_state`). Re-running `sync-intel` is idempotent.
+Exit codes: `0` success (possibly with quarantined records), `1` authentication,
+protocol or incomplete-sync error, `2` transient backend failure or registration
+problem; on exit `2` the durable cursor is not advanced.
 
 ### Evaluate rule and ML behaviour on the synthetic samples
 
@@ -603,15 +643,67 @@ key, a unique foreign key to `detections.id`, a foreign key to `nodes.id`, and
 stores the payload fields, evidence JSON, `payload_sha256`, `signature`,
 `report_created_at` and `received_at`.
 
+## Shared threat intelligence and receiver-side verification (M5)
+
+### Shared-report fetch API
+
+`GET /api/v1/agent/threat-reports?after_received_at=&after_id=&limit=` (requires
+`Authorization: Bearer <api_key>`) returns stored `ThreatReportRecord` objects
+authored by **other** nodes, oldest first in stable `(received_at, id)` cursor
+order. The receiver's own reports are always excluded server-side. Both cursor
+parameters must be supplied together (`after_received_at`, next `after_id`);
+a partial cursor returns `422 invalid_cursor`. Naive cursors are treated as
+UTC and offset-aware cursors are normalized to UTC before comparison. `limit`
+defaults to 100 (allowed 1-500). Unknown, malformed or revoked API keys return
+`401`/`403` as elsewhere. Reports added at the same timestamp after a page was
+read are still delivered on the next page because `id` completes the ordering
+key.
+
+`GET /api/v1/agent/nodes/{name}/identity` (requires a valid node bearer key)
+returns the public `NodePublicIdentity` shape only: `node_id`, `name`,
+`public_key`, `key_fingerprint`, `registered`. An unknown node returns `404
+node_not_found`. No secrets or private material are returned.
+
+### Independent agent verification and quarantine
+
+`sync-intel` does not trust the backend's list response. For each item it:
+
+1. Requires the `(report_id, received_at)` cursor envelope to position the item;
+   a list that is not an object array, lacks envelopes, is out of ascending
+   order, or repeats a record at/before the supplied cursor raises a protocol
+   error before the cursor advances.
+2. Validates the full `ThreatReportRecord` schema (and classifies ML engine,
+   `isolation_forest_anomaly` rule, or `severity=info` as `not_actionable`).
+3. Looks up the origin node's public identity and requires it to be registered
+   with a valid Ed25519 key and matching fingerprint.
+4. Requires the report origin `node_id`/`name` to match that identity, recomputes
+   the canonical unsigned payload hash (`payload_hash_mismatch`), and verifies
+   the Ed25519 signature with the registered key (`invalid_signature`), reusing
+   the shared contract helpers rather than duplicating crypto.
+5. Rechecks schema version, `engine=rule` and non-informational severity, then
+   stores the record and the verified origin key/fingerprint in
+   `received_intelligence`.
+
+Permanently invalid items (schema, unregistered/unknown origin, invalid key,
+fingerprint/origin mismatch, hash/signature failure, not-actionable) are
+recorded in `rejected_reports` with a reason code and never enter trusted
+intelligence; processing continues so one bad record cannot deadlock the
+cursor. Transient failures (connection errors, timeouts, `408`/`429`/`5xx`)
+propagate without advancing the cursor and are retried on the next run; the
+cursor is persisted only after the whole page has been handled. Verified and
+rejected report IDs are deduplicated, so replaying a page or recovering a
+corrupt/missing cursor is idempotent. Authentication failures (`401`/`403`) and
+protocol errors abort synchronization.
+
 ## Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Current result: **119 passed** (contracts 41, backend 31, agent 47; the
-pre-M2/M3 baseline was 45 tests and the pre-M4 baseline was 84 tests). Coverage
-includes:
+Current result: **143 passed** (contracts 41, backend 37, agent 65; the
+pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84 and the pre-M5
+baseline was 119 tests). Coverage includes:
 
 - Detection contracts: ML/rule disposition validation, ML feature schema,
   forbidden confidence field.
@@ -652,6 +744,21 @@ includes:
   hash/signature verification against the local identity, byte-identical
   retries, backend idempotency, private/API key absent from wire data, and
   refusal to silently replace a corrupted local signed report.
+- M5 backend (6 tests): authenticated shared-report fetch, self-exclusion and
+  empty result, equal-timestamp `(received_at, id)` tie-break pagination with a
+  mid-pagination arrival, partial-cursor `422 invalid_cursor`, non-UTC cursor
+  normalization, limit validation, revocation/missing-key rejection, and
+  public identity endpoint shape/404/registered flags.
+- M5 agent (18 tests): full verification matrix (valid, schema, hash,
+  rehashed-old-signature, signature, origin, unknown/unregistered origin,
+  invalid key, fingerprint mismatch, ML/info not-actionable), local store
+  idempotency and cursor offset/corruption handling, quarantine of every invalid
+  category while subsequent valid records still sync, duplicate idempotency,
+  malformed-envelope/out-of-order/regressing-page protocol errors without cursor
+  advance, transient list and identity failures with retry catch-up, fatal auth
+  failure, UTC cursor formatting/URL quoting, CLI parser/show/secret omission,
+  sync exit codes (`0`/`1`/`2`), and a real-backend three-agent end-to-end flow
+  covering self-exclusion, persisted cursors, reopen/idempotency and catch-up.
 
 Live three-process M3 verification was also run with real Uvicorn and three
 agent processes: all four rules produced detections owned by the expected
@@ -668,6 +775,19 @@ detection, tampered/rehashed/wrong-signature reports were rejected with `422`,
 an ML detection was rejected by both the agent CLI and backend, exact API and
 CLI retries returned idempotent success without new rows/events, and private
 keys/API keys did not appear in responses, logs or SQLite bytes.
+
+Live M5 verification (`runtime/verify_m5.ps1` against a real Uvicorn backend
+and real agent CLI processes) passed: node-a replayed captures (with
+informational ML detections present) and submitted four actionable signed
+reports; node-b and node-c each independently verified the valid reports into
+their own `intel.sqlite3` (re-verifying every stored row against node-a's
+registered key); node-a received none of its own reports; repeat syncs were
+idempotent; one stored report's signature was tampered in the backend DB and was
+quarantined as `invalid_signature` by both receivers while the next valid report
+still synced; the backend was stopped and `sync-intel` exited `2` with the
+cursor unchanged, then after restart and a new report both receivers caught up
+from the persisted cursor; and ML/informational detections were never reported
+or accepted as trusted intelligence.
 
 ## Why it is built this way
 
@@ -745,10 +865,11 @@ keys/API keys did not appear in responses, logs or SQLite bytes.
   local agents. `create_all()` adds new tables (`detections`,
   `threat_reports`) to an existing runtime database but will not alter existing
   columns.
-- Detection and threat-report read endpoints are unauthenticated in this local
-  prototype; only submissions require an agent API key. Anyone who can reach
-  the backend can read stored reports (which contain no packet payloads or
-  secrets, but do include indicators and flow metadata).
+- The general detection and threat-report read endpoints are unauthenticated in
+  this local prototype; submissions, shared-intelligence sync and node identity
+  lookup require an agent API key. Anyone who can reach the backend can still
+  read all stored reports through `/api/v1/threat-reports` (they contain no
+  packet payloads or secrets, but do include indicators and flow metadata).
 - **What a report signature proves.** Verification proves that the holder of
   the registered private key signed those exact canonical bytes and that they
   match a persisted detection owned by the same node. It does not prove that
@@ -796,42 +917,49 @@ keys/API keys did not appear in responses, logs or SQLite bytes.
   `train-ml`; there is no model version registry or drift detection.
 - ML alerts are informational by contract and schema. M4 enforces their
   exclusion from threat reports in the report contract, the agent report
-  pipeline and backend ingestion; M5 sharing and mitigation consumers must keep
-  reading only `threat_reports` and/or `engine=rule`, `informational=false`
-  detections.
-- No threat intelligence distribution between nodes (M5), approvals, kill
-  switch, simulated blocking, dashboard or frontend exists in this milestone.
-  M4 stops at signed report creation, backend verification/storage and read
-  APIs.
+  pipeline and backend ingestion; M5 receivers also reject ML/informational
+  records as `not_actionable` during verification, and M6+ mitigation consumers
+  must keep reading only verified `received_intelligence` and/or
+  `engine=rule`, `informational=false` detections.
+- **What M5 verification does not prove.** Receivers prove that the stored
+  report bytes match the origin's registered key and schema and that the report
+  is actionable; they do not prove the reported indicator is truly malicious or
+  that the origin host is uncompromised. A compromised node can still sign
+  fabricated detections it submitted. There is no corroboration, reputation,
+  age/freshness policy or automatic block in M5.
+- **M5 cursor and quarantine semantics.** Quarantine entries are recorded with
+  a reason code and counted in `sync-intel` output; there is no CLI to inspect
+  or clear them yet (read `intel.sqlite3` directly). Origin identities are
+  cached per sync run only, so a key revocation/rotation between runs is picked
+  up on the next sync, but already-stored trusted rows are not re-verified or
+  deleted if a key changes later. Shared-report paging relies on backend
+  `received_at` ordering, which is stable for SQLite storage but is not a
+  distributed snapshot across multiple backend workers.
+- M5 stops at distribution and receiver-side independent verification. There is
+  no simulated blocking, approval UI, kill switch, dashboard or frontend yet,
+  and no firewall is modified.
 
-## What M5 can reuse
+## M5 implementation notes
 
-1. **Verified report records, not raw detections.** M5 can read the persisted
-   `threat_reports` table or `GET /api/v1/threat-reports` and distribute
-   already-verified, signed records. Only actionable rule detections are ever
-   stored there; keep that invariant in every M5 consumer and never distribute
-   `engine=ml` / `informational=true` detections.
-2. **Shared canonicalization and signature verification.** `aegis_contracts`
-   already exports `ThreatReportPayload`, `SignedThreatReport`,
-   `ThreatReportRecord`, `canonical_threat_payload_bytes`,
-   `threat_payload_sha256`, `hash_matches`, `signature_matches` and
-   `sign_bytes`/`verify_bytes`. M5 receivers can re-verify the stored report
-   bytes against the originating node's registered public key
-   (`Node.public_key`, `key_fingerprint`) without reimplementing crypto.
-3. **Stable ids and audit trail.** Each report has an agent-generated
-   `report_id`, an original `detection_id`, a `payload_sha256` and one
-   `threat_report.recorded` audit event. M5 can key deliveries, approvals and
-   simulated blocks off these IDs and reuse the same idempotency/conflict
-   conventions.
-4. **Stable flow/evidence schema.** `FlowRecord`, `ML_FEATURE_NAMES` and
-   `FLOW_SCHEMA_VERSION` live in `aegis_contracts` and are shared by the agent
-   and backend. Changing the feature list requires bumping the schema version
-   and retraining the model; loading rejects mismatched metadata.
-5. **Node policy seeds and identity anchor.** The three nodes already carry
-   different starting policies (`auto` vs `approval` and an allowlist on
-   `node-b`), ready for simulated mitigation and approval workflows. Node
-   identity is bound to bearer auth plus the registered Ed25519 public key;
-   reuse that anchor for any signed commands or receipts M5 introduces.
-6. **Outbox starting point.** The agent already stores signed reports per
-   detection in `state.sqlite3` and reuses exact bytes on retry; M5 deliveries
-   can extend this local key/value state rather than inventing a new store.
+- **Shared fetch, not broadcast.** The backend exposes authenticated,
+  cursor-paginated `GET /api/v1/agent/threat-reports` for reports authored by
+  other nodes; it does not push reports or contact agents. Agents still only
+  make outbound HTTP calls on their sync schedule.
+- **Reuse of shared contracts.** Verification uses
+  `ThreatReportRecord`, `NodePublicIdentity`, `decode_public_key`,
+  `public_key_fingerprint`, `hash_matches`, `signature_matches` and
+  `signed_report_from_record` from `aegis_contracts`/`aegis_agent`; M5 did not
+  add a second crypto implementation.
+- **Local store separation.** Trusted intelligence lives in its own per-agent
+  SQLite file (`intel.sqlite3`) separate from `state.sqlite3`, with tables
+  `received_intelligence`, `rejected_reports` and `sync_state`. Only fully
+  verified reports are inserted into `received_intelligence`.
+- **Cursor safety.** The durable cursor is the last processed page item's
+  `(received_at, id)`. It is written only after every item in the page has
+  been verified or quarantined, so transient failures replay the page safely
+  and invalid records cannot wedge progress. Verified/rejected IDs already
+  persisted are skipped on replay, making retries and recoveries idempotent.
+- **Live verification harness.** `runtime/verify_m5.ps1` (with helper
+  `runtime/verify_m5_inspect.py`) runs under gitignored `runtime/` and drives
+  real Uvicorn and agent CLI processes through submission, sync, tamper
+  quarantine, self-exclusion, downtime/no-cursor-advance and catch-up checks.
