@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis-contracts"
+version = "0.1.0"
+description = "Shared AegisMesh wire contracts and cryptographic identity helpers."
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "pydantic>=2.9,<3.0",
+    "cryptography>=43,<50",
+]
+
+[tool.setuptools.packages.find]
+include = ["aegis_contracts*"]

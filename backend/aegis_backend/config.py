@@ -1,0 +1,53 @@
+"""Backend configuration loaded from environment variables and an optional .env."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="AEGIS_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "AegisMesh Backend"
+    app_version: str = "0.1.0"
+    environment: str = "development"
+    log_level: str = "INFO"
+
+    # SQLite is the approved local fallback because Docker/PostgreSQL are absent
+    # on this machine. PostgreSQL uses the same SQLAlchemy models:
+    #   postgresql+psycopg://aegis:aegis@localhost:5432/aegis
+    database_url: str = "sqlite:///./runtime/aegis.db"
+    runtime_dir: Path = Path("runtime")
+
+    heartbeat_interval_seconds: int = Field(default=3, ge=1, le=60)
+    offline_after_seconds: int = Field(default=15, ge=2, le=600)
+
+    # Written into generated seed files so agents know where the backend lives.
+    agent_backend_url: str = "http://127.0.0.1:8000"
+
+    @model_validator(mode="after")
+    def _validate_liveness_window(self) -> Settings:
+        if self.offline_after_seconds <= self.heartbeat_interval_seconds:
+            raise ValueError(
+                "AEGIS_OFFLINE_AFTER_SECONDS must be greater than "
+                "AEGIS_HEARTBEAT_INTERVAL_SECONDS"
+            )
+        return self
+
+    @property
+    def seed_dir(self) -> Path:
+        return self.runtime_dir / "seeds"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

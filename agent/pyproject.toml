@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis-agent"
+version = "0.1.0"
+description = "AegisMesh independent server agent runtime."
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "httpx>=0.27,<1.0",
+    "aegis-contracts>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["aegis_agent*"]

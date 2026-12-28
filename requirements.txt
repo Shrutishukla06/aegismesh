@@ -1,0 +1,5 @@
+# Install from the repository root with Python 3.13:
+#   .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+-e ./packages/aegis_contracts
+-e ./backend
+-e ./agent
