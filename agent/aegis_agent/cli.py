@@ -440,7 +440,56 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_show(args: argparse.Namespace) -> int:
+def _cmd_sync_intel(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
+    state_root = Path(args.state_root)
+    try:
+        validate_agent_name(args.name)
+        identity, id_path, _created = resolve_identity(
+            state_root,
+            args.name,
+            seed_file=Path(args.seed_file) if args.seed_file else None,
+            backend_url=args.backend_url,
+        )
+        _ensure_registered(
+            identity=identity,
+            id_path=id_path,
+            state_root=state_root,
+            timeout=args.timeout,
+        )
+    except IdentityError as exc:
+        logger.error("identity error: %s", exc)
+        return 2
+    except TransientBackendError as exc:
+        logger.error("backend unavailable during registration: %s", exc)
+        return 2
+    except AgentFatalError as exc:
+        logger.error("agent error: %s", exc)
+        return 1
+
+    client = BackendClient(identity.backend_url, identity.api_key, timeout=args.timeout)
+    try:
+        from aegis_agent.intel import sync_intel
+
+        result = sync_intel(identity, client, state_root)
+    except TransientBackendError as exc:
+        logger.error("backend unavailable: %s", exc)
+        return 2
+    except BackendHTTPError as exc:
+        logger.error("backend rejected sync: HTTP %s %s (%s)", exc.status_code, exc.code, exc.message)
+        return 1
+    except BackendProtocolError as exc:
+        logger.error("backend protocol error: %s", exc)
+        return 1
+    finally:
+        client.close()
+
+    print(
+        f"Threat intelligence for {identity.name}: "
+        f"{result['received']} received, {result['rejected']} rejected, "
+        f"{result['pages']} page(s) processed"
+    )
+    return 0
     state_root = Path(args.state_root)
     path = identity_path(state_root, args.name)
     try:
@@ -615,6 +664,34 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
     )
     report_parser.set_defaults(handler=_cmd_report)
+
+    sync_parser = subparsers.add_parser(
+        "sync-intel",
+        help="Fetch, independently verify and store shared threat intelligence.",
+    )
+    sync_parser.add_argument("--name", required=True, help="Agent/node name, e.g. node-b")
+    sync_parser.add_argument(
+        "--seed-file",
+        help="Seed file for a first-time identity (not needed after 'run' has registered).",
+    )
+    sync_parser.add_argument(
+        "--state-root",
+        default="runtime/agents",
+        help="Directory holding each agent's private local state (default: runtime/agents).",
+    )
+    sync_parser.add_argument(
+        "--backend-url",
+        help="Override the backend URL from the seed file (first run only).",
+    )
+    sync_parser.add_argument(
+        "--timeout", type=_positive_float, default=5.0, help="HTTP timeout (seconds)."
+    )
+    sync_parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    sync_parser.set_defaults(handler=_cmd_sync_intel)
 
     show_parser = subparsers.add_parser(
         "show",
