@@ -67,6 +67,13 @@ def policy_snapshot(node: Node) -> PolicySnapshot:
     )
 
 
+def get_node_public_identity(session: Session, name: str) -> Node:
+    node = session.scalar(select(Node).where(Node.name == name))
+    if node is None:
+        raise APIError(404, "node_not_found", "The requested node was not found.")
+    return node
+
+
 def node_status(node: Node, offline_after_seconds: int, now: datetime | None = None) -> str:
     if node.revoked_at is not None:
         return "revoked"

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from urllib.parse import quote
+from uuid import UUID
+
 import httpx
 from pydantic import ValidationError
 
@@ -13,10 +17,19 @@ from aegis_contracts import (
     DetectionReport,
     HeartbeatRequest,
     HeartbeatResponse,
+    NodePublicIdentity,
     SignedThreatReport,
     ThreatReportIngestResponse,
     ThreatReportRecord,
 )
+
+
+def _utc_iso(value: datetime) -> str:
+    """Format a cursor timestamp in UTC; naive values are treated as UTC."""
+
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
 
 
 class BackendClientError(Exception):
@@ -227,6 +240,59 @@ class BackendClient:
         except ValidationError as exc:
             raise BackendProtocolError(
                 "Backend threat report list failed validation."
+            ) from exc
+
+    def list_shared_threat_reports_raw(
+        self,
+        *,
+        after_received_at: datetime | None = None,
+        after_id: UUID | None = None,
+        limit: int = 100,
+    ) -> list[object]:
+        """Fetch one page of shared reports without validating individual items.
+
+        The synchronization layer validates every record independently so a
+        single malformed item can be quarantined instead of blocking the page.
+        """
+
+        params: dict[str, object] = {"limit": limit}
+        if after_received_at is not None:
+            params["after_received_at"] = _utc_iso(after_received_at)
+        if after_id is not None:
+            params["after_id"] = str(after_id)
+        body = self._get_json("/api/v1/agent/threat-reports", params=params)
+        if not isinstance(body, list):
+            raise BackendProtocolError("Backend returned a non-list JSON response.")
+        return body
+
+    def list_shared_threat_reports(
+        self,
+        *,
+        after_received_at: datetime | None = None,
+        after_id: UUID | None = None,
+        limit: int = 100,
+    ) -> list[ThreatReportRecord]:
+        body = self.list_shared_threat_reports_raw(
+            after_received_at=after_received_at,
+            after_id=after_id,
+            limit=limit,
+        )
+        try:
+            return [ThreatReportRecord.model_validate(item) for item in body]
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend shared threat report list failed validation."
+            ) from exc
+
+    def get_node_public_identity(self, name: str) -> NodePublicIdentity:
+        body = self._get_json(f"/api/v1/agent/nodes/{quote(name, safe='')}/identity")
+        if not isinstance(body, dict):
+            raise BackendProtocolError("Backend returned a non-object JSON response.")
+        try:
+            return NodePublicIdentity.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend node identity response failed validation."
             ) from exc
 
     def close(self) -> None:
