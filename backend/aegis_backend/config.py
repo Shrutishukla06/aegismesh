@@ -34,9 +34,16 @@ class Settings(BaseSettings):
     # Written into generated seed files so agents know where the backend lives.
     agent_backend_url: str = "http://127.0.0.1:8000"
 
-    # Optional shared operator bearer token for M6 policy/approval/audit APIs.
+    # Optional shared operator bearer token for M6/M7 operator APIs.
     # Never defaulted and never logged; when unset operator routes fail closed.
     operator_token: str | None = Field(default=None, repr=False)
+
+    # M7 central orchestration retry/recovery configuration. All values are
+    # bounded; retries only apply to transient failures with remaining budget.
+    mitigation_max_attempts: int = Field(default=3, ge=1, le=10)
+    mitigation_retry_backoff_seconds: int = Field(default=5, ge=0, le=3600)
+    mitigation_retry_max_backoff_seconds: int = Field(default=300, ge=0, le=86400)
+    mitigation_execution_timeout_seconds: int = Field(default=60, ge=1, le=3600)
 
     @field_validator("operator_token", mode="before")
     @classmethod
@@ -52,6 +59,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AEGIS_OFFLINE_AFTER_SECONDS must be greater than "
                 "AEGIS_HEARTBEAT_INTERVAL_SECONDS"
+            )
+        if self.mitigation_retry_max_backoff_seconds < self.mitigation_retry_backoff_seconds:
+            raise ValueError(
+                "AEGIS_MITIGATION_RETRY_MAX_BACKOFF_SECONDS must be greater than or "
+                "equal to AEGIS_MITIGATION_RETRY_BACKOFF_SECONDS"
             )
         return self
 

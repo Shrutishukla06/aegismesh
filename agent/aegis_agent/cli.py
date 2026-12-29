@@ -576,6 +576,7 @@ def _cmd_mitigate(args: argparse.Namespace) -> int:
         return 0
     deferred_types = [
         result.get("approvals", {}).get("sync_error_type"),
+        result.get("operations", {}).get("sync_error_type"),
         result.get("audit_error_type"),
     ]
     deferred_types = [item for item in deferred_types if item]
@@ -609,6 +610,10 @@ def _cmd_show_mitigations(args: argparse.Namespace) -> int:
         "simulated_blocks": [],
         "events": [],
         "pending_audit_events": 0,
+        "schema_versions": [],
+        "operations": [],
+        "attempts": [],
+        "transitions": [],
     }
     db_path = mitigation_db_path(state_root, args.name)
     if db_path.exists():

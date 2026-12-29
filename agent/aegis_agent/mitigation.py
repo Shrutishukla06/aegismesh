@@ -53,6 +53,231 @@ MITIGATION_DB_NAME = "mitigation.sqlite3"
 ACTION_TYPE = MitigationActionType.SIMULATED_BLOCK_IP.value
 
 
+# ---------------------------------------------------------------------------
+# Local SQLite schema migrations (M6 baseline + M7 orchestration mirrors)
+# ---------------------------------------------------------------------------
+
+_BASELINE_M6_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS policy_state (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        node_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        allowlist_json TEXT NOT NULL,
+        kill_switch INTEGER NOT NULL,
+        fetched_at TEXT NOT NULL,
+        source TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS policy_decisions (
+        decision_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        report_id TEXT NOT NULL,
+        origin_node_id TEXT,
+        origin_node_name TEXT,
+        threat_indicator TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        policy_version INTEGER NOT NULL,
+        policy_mode TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        evaluated_at TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        applied INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (report_id, policy_version)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mitigation_actions (
+        action_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        decision_id TEXT NOT NULL UNIQUE,
+        report_id TEXT NOT NULL,
+        origin_node_id TEXT,
+        origin_node_name TEXT,
+        threat_indicator TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        policy_version INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        decided_at TEXT,
+        decided_by TEXT,
+        decision_reason TEXT,
+        executed_at TEXT,
+        approval_synced INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (action_type, threat_indicator)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS simulated_blocks (
+        block_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL UNIQUE,
+        node_id TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        threat_indicator TEXT NOT NULL,
+        policy_version INTEGER NOT NULL,
+        simulated INTEGER NOT NULL CHECK (simulated = 1),
+        executed_at TEXT NOT NULL,
+        UNIQUE (action_type, threat_indicator)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mitigation_events (
+        event_id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        uploaded_at TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_mitigation_events_uploaded
+        ON mitigation_events (uploaded_at, occurred_at)
+    """,
+)
+
+_M7_LOCAL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS operation_links (
+        action_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        result_outcome TEXT,
+        current_attempt_id TEXT,
+        current_attempt_number INTEGER,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL,
+        retry_eligible INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
+        backoff_seconds INTEGER,
+        last_failure_class TEXT,
+        last_failure_code TEXT,
+        observed_state TEXT,
+        observed_attempt_id TEXT,
+        observed_block_id TEXT,
+        observed_at TEXT,
+        observed_details_json TEXT NOT NULL DEFAULT '{}',
+        requested_at TEXT,
+        updated_at TEXT,
+        execution_started_at TEXT,
+        terminal_at TEXT,
+        last_synced_at TEXT NOT NULL,
+        raw_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS local_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        claimed_at TEXT NOT NULL,
+        finished_at TEXT,
+        failure_class TEXT,
+        failure_code TEXT,
+        block_id TEXT,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        report_synced INTEGER NOT NULL DEFAULT 0,
+        synced_at TEXT,
+        UNIQUE (action_id, attempt_number)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_local_attempts_action
+        ON local_attempts (action_id, attempt_number)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS local_lifecycle_transitions (
+        transition_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        previous_state TEXT,
+        new_state TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        actor_type TEXT NOT NULL,
+        actor_id TEXT,
+        occurred_at TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_local_transitions_action
+        ON local_lifecycle_transitions (action_id, occurred_at)
+    """,
+)
+
+
+def _ensure_schema_migrations_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def run_local_migrations(
+    connection: sqlite3.Connection,
+    migrations: Iterable[tuple[int, str, tuple[str, ...]]] | None = None,
+) -> list[int]:
+    """Apply ordered local schema migrations transactionally.
+
+    Existing M6 ``mitigation.sqlite3`` files have all baseline tables but no
+    ``schema_migrations`` row; migration 1 creates tables idempotently
+    (``IF NOT EXISTS``) and records the baseline without touching any rows.
+    A failed migration rolls back both DDL and its marker so it can be retried.
+    """
+
+    _ensure_schema_migrations_table(connection)
+    ordered = sorted(
+        (
+            list(migrations)
+            if migrations is not None
+            else [
+                (1, "baseline_m6_local_store", _BASELINE_M6_STATEMENTS),
+                (2, "m7_local_orchestration", _M7_LOCAL_STATEMENTS),
+            ]
+        ),
+        key=lambda item: item[0],
+    )
+    applied = {
+        int(row[0])
+        for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+    newly_applied: list[int] = []
+    for version, name, statements in ordered:
+        if version in applied:
+            continue
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
+            ).fetchone()
+            if existing is None:
+                for statement in statements:
+                    connection.execute(statement)
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                    (version, name, _iso()),
+                )
+                newly_applied.append(version)
+            connection.execute("COMMIT")
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+        applied.add(version)
+    return newly_applied
+
+
 class MitigationError(ValueError):
     """A local persistence or mitigation integrity error (fail closed)."""
 
@@ -112,79 +337,7 @@ class MitigationStore:
         except OSError:  # pragma: no cover
             pass
         self._connection.execute("PRAGMA busy_timeout = 5000")
-        self._connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS policy_state (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                node_id TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                mode TEXT NOT NULL,
-                allowlist_json TEXT NOT NULL,
-                kill_switch INTEGER NOT NULL,
-                fetched_at TEXT NOT NULL,
-                source TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS policy_decisions (
-                decision_id TEXT PRIMARY KEY,
-                node_id TEXT NOT NULL,
-                report_id TEXT NOT NULL,
-                origin_node_id TEXT,
-                origin_node_name TEXT,
-                threat_indicator TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                policy_version INTEGER NOT NULL,
-                policy_mode TEXT NOT NULL,
-                outcome TEXT NOT NULL,
-                reason_code TEXT NOT NULL,
-                evaluated_at TEXT NOT NULL,
-                details_json TEXT NOT NULL,
-                applied INTEGER NOT NULL DEFAULT 0,
-                UNIQUE (report_id, policy_version)
-            );
-            CREATE TABLE IF NOT EXISTS mitigation_actions (
-                action_id TEXT PRIMARY KEY,
-                node_id TEXT NOT NULL,
-                decision_id TEXT NOT NULL UNIQUE,
-                report_id TEXT NOT NULL,
-                origin_node_id TEXT,
-                origin_node_name TEXT,
-                threat_indicator TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                status TEXT NOT NULL,
-                policy_version INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                decided_at TEXT,
-                decided_by TEXT,
-                decision_reason TEXT,
-                executed_at TEXT,
-                approval_synced INTEGER NOT NULL DEFAULT 0,
-                UNIQUE (action_type, threat_indicator)
-            );
-            CREATE TABLE IF NOT EXISTS simulated_blocks (
-                block_id TEXT PRIMARY KEY,
-                action_id TEXT NOT NULL UNIQUE,
-                node_id TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                threat_indicator TEXT NOT NULL,
-                policy_version INTEGER NOT NULL,
-                simulated INTEGER NOT NULL CHECK (simulated = 1),
-                executed_at TEXT NOT NULL,
-                UNIQUE (action_type, threat_indicator)
-            );
-            CREATE TABLE IF NOT EXISTS mitigation_events (
-                event_id TEXT PRIMARY KEY,
-                action TEXT NOT NULL,
-                entity_type TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                details_json TEXT NOT NULL,
-                occurred_at TEXT NOT NULL,
-                uploaded_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_mitigation_events_uploaded
-                ON mitigation_events (uploaded_at, occurred_at);
-            """
-        )
+        run_local_migrations(self._connection)
 
     @contextmanager
     def _tx(self):
@@ -362,6 +515,13 @@ class MitigationStore:
         ).fetchone()
         return None if row is None else self._decision_dict(row)
 
+    def get_decision_by_id(self, decision_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT * FROM policy_decisions WHERE decision_id = ?",
+            (str(decision_id),),
+        ).fetchone()
+        return None if row is None else self._decision_dict(row)
+
     def persist_decision(
         self,
         *,
@@ -460,6 +620,7 @@ class MitigationStore:
         expected_reason: str,
         expected_policy_version: int,
         now: datetime | None = None,
+        defer_execution: bool = False,
     ) -> dict[str, Any]:
         timestamp = _iso(now)
         result: dict[str, Any] = {
@@ -616,6 +777,78 @@ class MitigationStore:
 
             if outcome != MitigationDecisionOutcome.EXECUTE.value:
                 raise MitigationError(f"Unsupported stored decision outcome: {outcome!r}")
+
+            if defer_execution:
+                # M7: create the local action as approved without executing.
+                # The orchestration loop must claim a backend attempt and then
+                # perform the simulated block write through the normal gates.
+                self._connection.execute(
+                    """
+                    INSERT INTO mitigation_actions (
+                        action_id, node_id, decision_id, report_id,
+                        origin_node_id, origin_node_name, threat_indicator,
+                        action_type, status, policy_version, created_at,
+                        updated_at, approval_synced
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, 0)
+                    """,
+                    (
+                        action_id,
+                        node_id,
+                        decision_id,
+                        str(row["report_id"]),
+                        row["origin_node_id"],
+                        row["origin_node_name"],
+                        indicator,
+                        action_type,
+                        policy_version,
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                self._connection.execute(
+                    "UPDATE policy_decisions SET applied = 1 WHERE decision_id = ?",
+                    (decision_id,),
+                )
+                self._add_event(
+                    "action.created",
+                    "mitigation_action",
+                    action_id,
+                    {
+                        "action_id": action_id,
+                        "decision_id": decision_id,
+                        "report_id": str(row["report_id"]),
+                        "threat_indicator": indicator,
+                        "action_type": action_type,
+                        "status": "approved",
+                        "policy_version": policy_version,
+                        "simulated": True,
+                        "deferred_execution": True,
+                    },
+                    occurred_at=now,
+                )
+                self._add_event(
+                    "decision.applied",
+                    "mitigation_decision",
+                    decision_id,
+                    {
+                        "decision_id": decision_id,
+                        "outcome": outcome,
+                        "reason_code": row["reason_code"],
+                        "action_id": action_id,
+                        "action_status": "approved",
+                        "deferred_execution": True,
+                    },
+                    occurred_at=now,
+                )
+                result.update(
+                    {
+                        "action_created": True,
+                        "action_id": action_id,
+                        "action_status": "approved",
+                        "deferred_execution": True,
+                    }
+                )
+                return result
 
             block_id = str(uuid.uuid4())
             self._connection.execute(
@@ -1086,6 +1319,828 @@ class MitigationStore:
             return self._block_dict(block_row), True
 
     # ------------------------------------------------------------------
+    # M7 central-operation mirrors, local attempts and transitions
+    # ------------------------------------------------------------------
+
+    def schema_versions(self) -> list[int]:
+        rows = self._connection.execute(
+            "SELECT version FROM schema_migrations ORDER BY version ASC"
+        ).fetchall()
+        return [int(row["version"]) for row in rows]
+
+    def _link_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["retry_eligible"] = bool(data.get("retry_eligible"))
+        data["observed_details"] = _load_json_object(
+            data.pop("observed_details_json"), "operation observation details"
+        )
+        raw = data.pop("raw_json")
+        try:
+            data["operation"] = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise MitigationError("Corrupt operation snapshot JSON in local store.") from exc
+        return data
+
+    def list_operation_links(
+        self, *, action_id: str | None = None, state: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if action_id is not None:
+            clauses.append("action_id = ?")
+            params.append(str(action_id))
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(_enum_value(state))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._connection.execute(
+            f"SELECT * FROM operation_links {where} ORDER BY requested_at ASC, action_id ASC",
+            tuple(params),
+        ).fetchall()
+        return [self._link_dict(row) for row in rows]
+
+    def get_operation_link(self, action_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT * FROM operation_links WHERE action_id = ?", (str(action_id),)
+        ).fetchone()
+        return None if row is None else self._link_dict(row)
+
+    def upsert_operation_link(
+        self,
+        operation: dict[str, Any],
+        *,
+        event_action: str | None = None,
+        event_details: dict[str, Any] | None = None,
+        force_event: bool = False,
+        transition_reason: str = "state_synced",
+        actor_type: str = "backend",
+        actor_id: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Persist the latest central operation record and local state history."""
+
+        action_id = str(operation["action_id"])
+        node_id = str(operation["node_id"])
+        state = _enum_value(operation["state"])
+        retry = dict(operation.get("retry") or {})
+        observed_details = dict(operation.get("observed_details") or {})
+        timestamp = now
+        timestamp_iso = _iso(now)
+        raw_json = json.dumps(
+            operation, sort_keys=True, separators=(",", ":"), default=str
+        )
+        with self._tx():
+            existing = self._connection.execute(
+                "SELECT * FROM operation_links WHERE action_id = ?", (action_id,)
+            ).fetchone()
+            previous_state = None if existing is None else str(existing["state"])
+            state_changed = previous_state != state
+            self._connection.execute(
+                """
+                INSERT INTO operation_links (
+                    action_id, node_id, state, result_outcome,
+                    current_attempt_id, current_attempt_number,
+                    attempt_count, max_attempts, retry_eligible,
+                    next_retry_at, backoff_seconds, last_failure_class,
+                    last_failure_code, observed_state, observed_attempt_id,
+                    observed_block_id, observed_at, observed_details_json,
+                    requested_at, updated_at, execution_started_at, terminal_at,
+                    last_synced_at, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(action_id) DO UPDATE SET
+                    node_id = excluded.node_id,
+                    state = excluded.state,
+                    result_outcome = excluded.result_outcome,
+                    current_attempt_id = excluded.current_attempt_id,
+                    current_attempt_number = excluded.current_attempt_number,
+                    attempt_count = excluded.attempt_count,
+                    max_attempts = excluded.max_attempts,
+                    retry_eligible = excluded.retry_eligible,
+                    next_retry_at = excluded.next_retry_at,
+                    backoff_seconds = excluded.backoff_seconds,
+                    last_failure_class = excluded.last_failure_class,
+                    last_failure_code = excluded.last_failure_code,
+                    observed_state = excluded.observed_state,
+                    observed_attempt_id = excluded.observed_attempt_id,
+                    observed_block_id = excluded.observed_block_id,
+                    observed_at = excluded.observed_at,
+                    observed_details_json = excluded.observed_details_json,
+                    requested_at = excluded.requested_at,
+                    updated_at = excluded.updated_at,
+                    execution_started_at = excluded.execution_started_at,
+                    terminal_at = excluded.terminal_at,
+                    last_synced_at = excluded.last_synced_at,
+                    raw_json = excluded.raw_json
+                """,
+                (
+                    action_id,
+                    node_id,
+                    state,
+                    operation.get("result_outcome"),
+                    (
+                        None
+                        if operation.get("current_attempt_id") is None
+                        else str(operation.get("current_attempt_id"))
+                    ),
+                    operation.get("current_attempt_number"),
+                    int(retry.get("attempt_count", 0)),
+                    int(retry.get("max_attempts", 1)),
+                    1 if retry.get("retry_eligible") else 0,
+                    retry.get("next_retry_at"),
+                    retry.get("backoff_seconds"),
+                    retry.get("last_failure_class"),
+                    retry.get("last_failure_code"),
+                    operation.get("observed_state"),
+                    (
+                        None
+                        if operation.get("observed_attempt_id") is None
+                        else str(operation.get("observed_attempt_id"))
+                    ),
+                    (
+                        None
+                        if operation.get("observed_block_id") is None
+                        else str(operation.get("observed_block_id"))
+                    ),
+                    operation.get("observed_at"),
+                    json.dumps(
+                        observed_details,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ),
+                    operation.get("requested_at"),
+                    operation.get("updated_at"),
+                    operation.get("execution_started_at"),
+                    operation.get("terminal_at"),
+                    timestamp_iso,
+                    raw_json,
+                ),
+            )
+            if state_changed:
+                self._connection.execute(
+                    """
+                    INSERT INTO local_lifecycle_transitions (
+                        transition_id, action_id, node_id, previous_state,
+                        new_state, reason_code, actor_type, actor_id,
+                        occurred_at, details_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        action_id,
+                        node_id,
+                        previous_state,
+                        state,
+                        transition_reason[:64],
+                        actor_type[:16],
+                        None if actor_id is None else str(actor_id)[:64],
+                        timestamp_iso,
+                        json.dumps(
+                            {
+                                "action_id": action_id,
+                                "previous_state": previous_state,
+                                "state": state,
+                                "attempt_id": operation.get("current_attempt_id"),
+                                "attempt_number": operation.get("current_attempt_number"),
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            default=str,
+                        ),
+                    ),
+                )
+            if state_changed or force_event:
+                self._add_event(
+                    event_action or "operation.state_changed",
+                    "mitigation_operation",
+                    action_id,
+                    {
+                        "action_id": action_id,
+                        "previous_state": previous_state,
+                        "state": state,
+                        "result_outcome": operation.get("result_outcome"),
+                        "current_attempt_id": operation.get("current_attempt_id"),
+                        "current_attempt_number": operation.get("current_attempt_number"),
+                        "attempt_count": int(retry.get("attempt_count", 0)),
+                        "max_attempts": int(retry.get("max_attempts", 1)),
+                        "retry_eligible": bool(retry.get("retry_eligible")),
+                        "next_retry_at": retry.get("next_retry_at"),
+                        "last_failure_class": retry.get("last_failure_class"),
+                        "last_failure_code": retry.get("last_failure_code"),
+                        "observed_state": operation.get("observed_state"),
+                        "observed_block_id": operation.get("observed_block_id"),
+                        **(event_details or {}),
+                    },
+                    occurred_at=timestamp,
+                )
+        return state_changed
+
+    def list_local_attempts(self, *, action_id: str | None = None) -> list[dict[str, Any]]:
+        if action_id is None:
+            rows = self._connection.execute(
+                "SELECT * FROM local_attempts ORDER BY action_id ASC, attempt_number ASC"
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM local_attempts
+                WHERE action_id = ?
+                ORDER BY attempt_number ASC, attempt_id ASC
+                """,
+                (str(action_id),),
+            ).fetchall()
+        return [self._attempt_dict(row) for row in rows]
+
+    def _attempt_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["report_synced"] = bool(data.get("report_synced"))
+        data["details"] = _load_json_object(data.pop("details_json"), "attempt details")
+        return data
+
+    def get_local_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+        ).fetchone()
+        return None if row is None else self._attempt_dict(row)
+
+    def prepare_local_attempt(
+        self,
+        action_id: str,
+        attempt_id: str,
+        *,
+        node_id: UUID | str,
+        now: datetime | None = None,
+    ) -> int:
+        """Journal a pre-claim attempt placeholder so a crash is recoverable."""
+
+        timestamp = _iso(now)
+        with self._tx():
+            # Any leftover unconfirmed placeholder was never granted by the
+            # backend (granted attempts are adopted from EXECUTING state).
+            self._connection.execute(
+                "DELETE FROM local_attempts WHERE action_id = ? AND status = 'claiming'",
+                (str(action_id),),
+            )
+            row = self._connection.execute(
+                "SELECT COALESCE(MAX(attempt_number), 0) AS max_number FROM local_attempts WHERE action_id = ?",
+                (str(action_id),),
+            ).fetchone()
+            attempt_number = int(row["max_number"]) + 1
+            self._connection.execute(
+                """
+                INSERT INTO local_attempts (
+                    attempt_id, action_id, node_id, attempt_number, status,
+                    claimed_at, details_json, report_synced
+                ) VALUES (?, ?, ?, ?, 'claiming', ?, '{}', 0)
+                """,
+                (
+                    str(attempt_id),
+                    str(action_id),
+                    str(node_id),
+                    attempt_number,
+                    timestamp,
+                ),
+            )
+            return attempt_number
+
+    def discard_local_attempt(self, attempt_id: str) -> bool:
+        cursor = self._connection.execute(
+            "DELETE FROM local_attempts WHERE attempt_id = ? AND status = 'claiming'",
+            (str(attempt_id),),
+        )
+        return cursor.rowcount > 0
+
+    def mark_local_attempt_claimed(
+        self,
+        attempt_id: str,
+        *,
+        attempt_number: int,
+        claimed_at: datetime | str,
+    ) -> None:
+        claimed_iso = claimed_at if isinstance(claimed_at, str) else _iso(claimed_at)
+        if claimed_iso.endswith("Z"):
+            claimed_iso = claimed_iso.replace("Z", "+00:00")
+        with self._tx():
+            row = self._connection.execute(
+                "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+            ).fetchone()
+            if row is None:
+                raise MitigationError("Local attempt journal row disappeared.")
+            self._connection.execute(
+                """
+                UPDATE local_attempts
+                SET status = 'claimed', attempt_number = ?, claimed_at = ?
+                WHERE attempt_id = ?
+                """,
+                (int(attempt_number), claimed_iso, str(attempt_id)),
+            )
+
+    def adopt_backend_attempt(
+        self,
+        *,
+        attempt_id: str,
+        action_id: str,
+        node_id: str,
+        attempt_number: int,
+        status: str,
+        claimed_at: datetime | str,
+        failure_class: str | None = None,
+        failure_code: str | None = None,
+        block_id: str | None = None,
+        details: dict[str, Any] | None = None,
+        reported: bool = False,
+        synced_at: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Mirror a backend attempt when local execution journal is absent."""
+
+        claimed_iso = claimed_at if isinstance(claimed_at, str) else _iso(claimed_at)
+        if claimed_iso.endswith("Z"):
+            claimed_iso = claimed_iso.replace("Z", "+00:00")
+        synced_iso: str | None = None
+        if synced_at is not None:
+            synced_iso = synced_at if isinstance(synced_at, str) else _iso(synced_at)
+            if synced_iso.endswith("Z"):
+                synced_iso = synced_iso.replace("Z", "+00:00")
+        with self._tx():
+            existing = self._connection.execute(
+                "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+            ).fetchone()
+            if existing is None:
+                self._connection.execute(
+                    """
+                    INSERT INTO local_attempts (
+                        attempt_id, action_id, node_id, attempt_number, status,
+                        claimed_at, finished_at, failure_class, failure_code,
+                        block_id, details_json, report_synced, synced_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(attempt_id),
+                        str(action_id),
+                        str(node_id),
+                        int(attempt_number),
+                        status,
+                        claimed_iso,
+                        None if status == "claimed" else claimed_iso,
+                        failure_class,
+                        failure_code,
+                        None if block_id is None else str(block_id),
+                        json.dumps(details or {}, sort_keys=True, separators=(",", ":"), default=str),
+                        1 if reported else 0,
+                        synced_iso,
+                    ),
+                )
+            elif existing["status"] == "claiming" and status == "claimed":
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'claimed', attempt_number = ?, claimed_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (int(attempt_number), claimed_iso, str(attempt_id)),
+                )
+            row = self._connection.execute(
+                "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+            ).fetchone()
+            assert row is not None
+            return self._attempt_dict(row)
+
+    def execute_local_attempt(
+        self,
+        action_id: str,
+        attempt_id: str,
+        *,
+        policy_version: int,
+        outcome_status: str = "succeeded",
+        failure_code: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Atomically create the simulated block and mark the attempt outcome."""
+
+        if outcome_status not in ("succeeded", "uncertain"):
+            raise MitigationError(f"Unsupported attempt execution outcome: {outcome_status!r}")
+        timestamp = _iso(now)
+        with self._tx():
+            action = self._connection.execute(
+                "SELECT * FROM mitigation_actions WHERE action_id = ?", (str(action_id),)
+            ).fetchone()
+            if action is None:
+                raise MitigationError("Local mitigation action disappeared.")
+            attempt = self._connection.execute(
+                "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+            ).fetchone()
+            if attempt is None:
+                raise MitigationError("Local attempt journal row disappeared.")
+            if str(attempt["action_id"]) != str(action_id):
+                raise MitigationError("Local attempt does not belong to the action.")
+
+            existing_block = self._connection.execute(
+                "SELECT * FROM simulated_blocks WHERE action_id = ?", (str(action_id),)
+            ).fetchone()
+            if existing_block is not None:
+                if action["status"] != "executed":
+                    self._connection.execute(
+                        "UPDATE mitigation_actions SET status = 'executed', updated_at = ? WHERE action_id = ?",
+                        (timestamp, str(action_id)),
+                    )
+                if outcome_status == "succeeded":
+                    self._connection.execute(
+                        """
+                        UPDATE local_attempts
+                        SET status = 'succeeded', block_id = ?, failure_class = NULL,
+                            failure_code = NULL, finished_at = ?
+                        WHERE attempt_id = ?
+                        """,
+                        (
+                            str(existing_block["block_id"]),
+                            timestamp,
+                            str(attempt_id),
+                        ),
+                    )
+                else:
+                    self._connection.execute(
+                        """
+                        UPDATE local_attempts
+                        SET status = 'uncertain', block_id = NULL,
+                            failure_class = 'uncertain', failure_code = ?,
+                            finished_at = ?
+                        WHERE attempt_id = ?
+                        """,
+                        (
+                            failure_code or "simulated_uncertain_failure",
+                            timestamp,
+                            str(attempt_id),
+                        ),
+                    )
+                return self._block_dict(existing_block), False
+
+            if action["status"] != "approved":
+                raise MitigationError(
+                    "Refusing to execute a local mitigation action that is not approved."
+                )
+
+            if outcome_status == "uncertain":
+                # Simulated uncertain outcome: no local block is written and the
+                # action stays approved.  The backend must move to explicit
+                # recovery before any later attempt may run.
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'uncertain', block_id = NULL,
+                        failure_class = 'uncertain', failure_code = ?,
+                        finished_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (
+                        failure_code or "simulated_uncertain_failure",
+                        timestamp,
+                        str(attempt_id),
+                    ),
+                )
+                self._add_event(
+                    "attempt.uncertain",
+                    "mitigation_attempt",
+                    str(attempt_id),
+                    {
+                        "action_id": str(action_id),
+                        "attempt_id": str(attempt_id),
+                        "attempt_number": int(attempt["attempt_number"]),
+                        "threat_indicator": action["threat_indicator"],
+                        "action_type": action["action_type"],
+                        "policy_version": int(policy_version),
+                        "failure_class": "uncertain",
+                        "failure_code": failure_code or "simulated_uncertain_failure",
+                        "simulated": True,
+                    },
+                    occurred_at=now,
+                )
+                return None, False
+
+            block_id = str(uuid.uuid4())
+            self._connection.execute(
+                """
+                INSERT INTO simulated_blocks (
+                    block_id, action_id, node_id, action_type,
+                    threat_indicator, policy_version, simulated, executed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    block_id,
+                    str(action_id),
+                    action["node_id"],
+                    action["action_type"],
+                    action["threat_indicator"],
+                    int(policy_version),
+                    timestamp,
+                ),
+            )
+            self._connection.execute(
+                """
+                UPDATE mitigation_actions
+                SET status = 'executed', updated_at = ?, executed_at = ?
+                WHERE action_id = ?
+                """,
+                (timestamp, timestamp, str(action_id)),
+            )
+            if outcome_status == "succeeded":
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'succeeded', block_id = ?, failure_class = NULL,
+                        failure_code = NULL, finished_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (block_id, timestamp, str(attempt_id)),
+                )
+            else:
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'uncertain', block_id = NULL,
+                        failure_class = 'uncertain', failure_code = ?,
+                        finished_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (
+                        failure_code or "simulated_uncertain_failure",
+                        timestamp,
+                        str(attempt_id),
+                    ),
+                )
+            self._add_event(
+                "action.executed",
+                "mitigation_action",
+                str(action_id),
+                {
+                    "action_id": str(action_id),
+                    "block_id": block_id,
+                    "threat_indicator": action["threat_indicator"],
+                    "action_type": action["action_type"],
+                    "policy_version": int(policy_version),
+                    "attempt_id": str(attempt_id),
+                    "simulated": True,
+                },
+                occurred_at=now,
+            )
+            self._add_event(
+                "block.simulated",
+                "simulated_block",
+                block_id,
+                {
+                    "block_id": block_id,
+                    "action_id": str(action_id),
+                    "threat_indicator": action["threat_indicator"],
+                    "action_type": action["action_type"],
+                    "policy_version": int(policy_version),
+                    "attempt_id": str(attempt_id),
+                    "simulated": True,
+                },
+                occurred_at=now,
+            )
+            block_row = self._connection.execute(
+                "SELECT * FROM simulated_blocks WHERE block_id = ?", (block_id,)
+            ).fetchone()
+            assert block_row is not None
+            return self._block_dict(block_row), True
+
+    def record_local_attempt_failure(
+        self,
+        action_id: str,
+        attempt_id: str,
+        *,
+        failure_class: str,
+        failure_code: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        timestamp = _iso(now)
+        with self._tx():
+            action = self._connection.execute(
+                "SELECT * FROM mitigation_actions WHERE action_id = ?", (str(action_id),)
+            ).fetchone()
+            if action is None:
+                raise MitigationError("Local mitigation action disappeared.")
+            attempt = self._connection.execute(
+                "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+            ).fetchone()
+            if attempt is None:
+                raise MitigationError("Local attempt journal row disappeared.")
+            if str(attempt["action_id"]) != str(action_id):
+                raise MitigationError("Local attempt does not belong to the action.")
+            block = self._connection.execute(
+                "SELECT 1 FROM simulated_blocks WHERE action_id = ?", (str(action_id),)
+            ).fetchone()
+            if block is not None:
+                raise MitigationError(
+                    "Local simulated block already exists; refusing a failure outcome."
+                )
+            if attempt["status"] not in ("claiming", "claimed"):
+                raise MitigationError(
+                    f"Attempt outcome already recorded as {attempt['status']!r}."
+                )
+            self._connection.execute(
+                """
+                UPDATE local_attempts
+                SET status = 'failed', failure_class = ?, failure_code = ?,
+                    block_id = NULL, finished_at = ?, report_synced = 0,
+                    synced_at = NULL
+                WHERE attempt_id = ?
+                """,
+                (failure_class, failure_code, timestamp, str(attempt_id)),
+            )
+            self._add_event(
+                "attempt.failed",
+                "mitigation_attempt",
+                str(attempt_id),
+                {
+                    "action_id": str(action_id),
+                    "attempt_id": str(attempt_id),
+                    "attempt_number": int(attempt["attempt_number"]),
+                    "threat_indicator": action["threat_indicator"],
+                    "action_type": action["action_type"],
+                    "policy_version": int(action["policy_version"]),
+                    "failure_class": failure_class,
+                    "failure_code": failure_code,
+                    "simulated": True,
+                },
+                occurred_at=now,
+            )
+            row = self._connection.execute(
+                "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+            ).fetchone()
+            assert row is not None
+            return self._attempt_dict(row)
+
+    def mark_local_attempt_report_synced(
+        self, attempt_id: str, *, now: datetime | None = None
+    ) -> bool:
+        timestamp = _iso(now)
+        with self._tx():
+            cursor = self._connection.execute(
+                """
+                UPDATE local_attempts
+                SET report_synced = 1, synced_at = ?
+                WHERE attempt_id = ? AND report_synced = 0
+                """,
+                (timestamp, str(attempt_id)),
+            )
+            return cursor.rowcount > 0
+
+    def update_local_attempt_from_reconcile(
+        self,
+        attempt_id: str,
+        *,
+        observed_state: str,
+        block_id: str | None = None,
+        failure_class: str | None = None,
+        failure_code: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _iso(now)
+        with self._tx():
+            row = self._connection.execute(
+                "SELECT * FROM local_attempts WHERE attempt_id = ?", (str(attempt_id),)
+            ).fetchone()
+            if row is None:
+                return
+            if observed_state == "succeeded" and block_id is not None:
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'succeeded', block_id = ?,
+                        failure_class = NULL, failure_code = NULL,
+                        finished_at = COALESCE(finished_at, ?),
+                        report_synced = 1, synced_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (str(block_id), timestamp, timestamp, str(attempt_id)),
+                )
+            elif observed_state == "failed":
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'failed', block_id = NULL,
+                        failure_class = ?, failure_code = ?,
+                        finished_at = COALESCE(finished_at, ?),
+                        report_synced = 1, synced_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (
+                        failure_class or "permanent",
+                        failure_code or "observed_failed",
+                        timestamp,
+                        timestamp,
+                        str(attempt_id),
+                    ),
+                )
+            elif observed_state == "uncertain":
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'uncertain', block_id = NULL,
+                        failure_class = 'uncertain', failure_code = ?,
+                        finished_at = COALESCE(finished_at, ?),
+                        report_synced = 1, synced_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (
+                        failure_code or "observed_uncertain",
+                        timestamp,
+                        timestamp,
+                        str(attempt_id),
+                    ),
+                )
+            elif observed_state == "not_executed":
+                # No local simulated block exists and no failure was recorded:
+                # the interrupted attempt provably did not execute locally.
+                self._connection.execute(
+                    """
+                    UPDATE local_attempts
+                    SET status = 'uncertain', block_id = NULL,
+                        failure_class = 'uncertain', failure_code = ?,
+                        finished_at = COALESCE(finished_at, ?),
+                        report_synced = 1, synced_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (
+                        failure_code or "interrupted_not_executed",
+                        timestamp,
+                        timestamp,
+                        str(attempt_id),
+                    ),
+                )
+
+    def mark_action_cancelled(
+        self,
+        action_id: str,
+        *,
+        reason: str,
+        operation_state: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        timestamp = _iso(now)
+        with self._tx():
+            row = self._connection.execute(
+                "SELECT * FROM mitigation_actions WHERE action_id = ?", (str(action_id),)
+            ).fetchone()
+            if row is None:
+                raise MitigationError("Local mitigation action disappeared.")
+            if row["status"] not in ("pending_approval", "approved"):
+                return False
+            previous_status = str(row["status"])
+            self._connection.execute(
+                """
+                UPDATE mitigation_actions
+                SET status = 'cancelled', updated_at = ?
+                WHERE action_id = ?
+                """,
+                (timestamp, str(action_id)),
+            )
+            self._add_event(
+                "action.cancelled",
+                "mitigation_action",
+                str(action_id),
+                {
+                    "action_id": str(action_id),
+                    "decision_id": row["decision_id"],
+                    "threat_indicator": row["threat_indicator"],
+                    "action_type": row["action_type"],
+                    "previous_status": previous_status,
+                    "reason": reason,
+                    "operation_state": operation_state,
+                },
+                occurred_at=now,
+            )
+            return True
+
+    def list_local_transitions(
+        self, *, action_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        if action_id is None:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM local_lifecycle_transitions
+                ORDER BY occurred_at ASC, transition_id ASC
+                """
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM local_lifecycle_transitions
+                WHERE action_id = ?
+                ORDER BY occurred_at ASC, transition_id ASC
+                """,
+                (str(action_id),),
+            ).fetchall()
+        transitions: list[dict[str, Any]] = []
+        for row in rows:
+            data = dict(row)
+            data["details"] = _load_json_object(
+                data.pop("details_json"), "lifecycle transition details"
+            )
+            transitions.append(data)
+        return transitions
+
+    # ------------------------------------------------------------------
     # Audit outbox
     # ------------------------------------------------------------------
 
@@ -1154,6 +2209,10 @@ class MitigationStore:
             "simulated_blocks": blocks,
             "events": events,
             "pending_audit_events": sum(1 for event in events if event.get("uploaded_at") is None),
+            "schema_versions": self.schema_versions(),
+            "operations": self.list_operation_links(),
+            "attempts": self.list_local_attempts(),
+            "transitions": self.list_local_transitions(),
         }
 
 
@@ -1222,7 +2281,11 @@ def _aggregate_apply_result(counters: dict[str, Any], result: dict[str, Any]) ->
             counters["pending_approvals_created"] = (
                 counters.get("pending_approvals_created", 0) + 1
             )
-    if result.get("block_created"):
+    # In the M7 deferred flow, an EXECUTE decision creates the local action
+    # first and only simulates the block after the backend grants an attempt.
+    # The evaluation counter still reflects the executed auto decision exactly
+    # as in M6, while actual block counts come from the orchestration outcome.
+    if result.get("block_created") or result.get("deferred_execution"):
         counters["simulated_blocks_created"] = (
             counters.get("simulated_blocks_created", 0) + 1
         )
@@ -1235,6 +2298,8 @@ def _evaluate_rows(
     snapshot: PolicySnapshot,
     *,
     apply: bool,
+    defer_execution: bool = False,
+    deferred_action_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     counters: dict[str, Any] = {
         "policy_version": snapshot.version,
@@ -1295,8 +2360,15 @@ def _evaluate_rows(
                         expected_outcome=outcome,
                         expected_reason=reason_code,
                         expected_policy_version=snapshot.version,
+                        defer_execution=defer_execution,
                     )
                     _aggregate_apply_result(counters, result)
+                    if (
+                        deferred_action_ids is not None
+                        and result.get("deferred_execution")
+                        and result.get("action_id")
+                    ):
+                        deferred_action_ids.append(str(result["action_id"]))
                 else:
                     counters["decisions_skipped"] += 1
                 continue
@@ -1356,8 +2428,15 @@ def _evaluate_rows(
                 expected_outcome=outcome,
                 expected_reason=reason_code,
                 expected_policy_version=snapshot.version,
+                defer_execution=defer_execution,
             )
             _aggregate_apply_result(counters, result)
+            if (
+                deferred_action_ids is not None
+                and result.get("deferred_execution")
+                and result.get("action_id")
+            ):
+                deferred_action_ids.append(str(result["action_id"]))
     return counters
 
 
@@ -1460,6 +2539,39 @@ def refresh_approval_statuses(
     return {"approved": approved, "rejected": rejected}
 
 
+def execution_block_reason(
+    action: dict[str, Any],
+    intel_store: IntelStore,
+    snapshot: PolicySnapshot,
+) -> str | None:
+    """Re-run every local M6 gate before a simulated action may execute.
+
+    Returns ``None`` only when the stored report still re-verifies and the
+    fresh local policy permits execution.  The exact policy reason strings are
+    preserved so audit/blocked counters remain compatible with M6.
+    """
+
+    try:
+        report_id = UUID(str(action["report_id"]))
+    except (TypeError, ValueError):
+        return MitigationDecisionReason.REPORT_NOT_ACTIONABLE_OR_UNVERIFIED.value
+    row = intel_store.get_verified(report_id)
+    record, _detail = (
+        (None, "stored_report_missing")
+        if row is None
+        else verify_stored_intel_row(row)
+    )
+    if record is None or record.threat_indicator != action["threat_indicator"]:
+        return MitigationDecisionReason.REPORT_NOT_ACTIONABLE_OR_UNVERIFIED.value
+    if snapshot.kill_switch:
+        return MitigationDecisionReason.KILL_SWITCH.value
+    if snapshot.mode == PolicyMode.OFF:
+        return MitigationDecisionReason.MODE_OFF.value
+    if is_allowlisted(action["threat_indicator"], snapshot.allowlist):
+        return MitigationDecisionReason.ALLOWLISTED.value
+    return None
+
+
 def execute_approved_actions(
     identity: AgentIdentity,
     store: MitigationStore,
@@ -1471,32 +2583,7 @@ def execute_approved_actions(
     blocked = 0
     for action in store.list_actions(status="approved"):
         action_id = str(action["action_id"])
-        try:
-            report_id = UUID(str(action["report_id"]))
-        except (TypeError, ValueError):
-            blocked_reason = MitigationDecisionReason.REPORT_NOT_ACTIONABLE_OR_UNVERIFIED.value
-            if store.record_blocked_execution_once(
-                action_id, reason_code=blocked_reason, policy_version=snapshot.version
-            ):
-                blocked += 1
-            continue
-        row = intel_store.get_verified(report_id)
-        record, _detail = (
-            (None, "stored_report_missing")
-            if row is None
-            else verify_stored_intel_row(row)
-        )
-        if record is None or record.threat_indicator != action["threat_indicator"]:
-            blocked_reason = MitigationDecisionReason.REPORT_NOT_ACTIONABLE_OR_UNVERIFIED.value
-        elif snapshot.kill_switch:
-            blocked_reason = MitigationDecisionReason.KILL_SWITCH.value
-        elif snapshot.mode == PolicyMode.OFF:
-            blocked_reason = MitigationDecisionReason.MODE_OFF.value
-        elif is_allowlisted(action["threat_indicator"], snapshot.allowlist):
-            blocked_reason = MitigationDecisionReason.ALLOWLISTED.value
-        else:
-            blocked_reason = ""
-
+        blocked_reason = execution_block_reason(action, intel_store, snapshot)
         if blocked_reason:
             if store.record_blocked_execution_once(
                 action_id, reason_code=blocked_reason, policy_version=snapshot.version
@@ -1617,11 +2704,28 @@ def run_mitigation_cycle(
             identity.node_id, snapshot, source="mitigation"
         )
         evaluation = _evaluate_rows(
-            identity, store, intel_store, snapshot, apply=True
+            identity,
+            store,
+            intel_store,
+            snapshot,
+            apply=True,
+            defer_execution=True,
         )
-        approved_execution = execute_approved_actions(
-            identity, store, intel_store, snapshot
+        from aegis_agent.orchestration import orchestrate_mitigation_operations
+
+        orchestration = orchestrate_mitigation_operations(
+            identity, store, intel_store, client, snapshot
         )
+        approved_execution = {
+            "executed": orchestration["executed"],
+            "simulated_blocks_created": orchestration["simulated_blocks_created"],
+            "blocked": orchestration["blocked"],
+        }
+        operations = {
+            key: value
+            for key, value in orchestration.items()
+            if key not in ("executed", "simulated_blocks_created", "blocked")
+        }
 
         approval_sync_error: str | None = None
         approval_sync_error_type: str | None = None
@@ -1656,6 +2760,7 @@ def run_mitigation_cycle(
                 "sync_error_type": approval_sync_error_type,
             },
             "approved_execution": approved_execution,
+            "operations": operations,
             "total_simulated_blocks": len(store.list_simulated_blocks()),
             "audit_uploaded": audit_uploaded,
             "audit_pending": store.count_pending_events(),

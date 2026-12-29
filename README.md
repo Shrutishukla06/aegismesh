@@ -6,7 +6,7 @@ Servers B and C verify it and decide independently whether to simulate a
 block.** This repository is a hackathon build of that idea; it is not a
 production security product.
 
-## Current status: Phase 2 M6 complete (M0-M6 complete)
+## Current status: Phase 2 M7 complete (M0-M7 complete)
 
 Implemented and verified:
 
@@ -55,8 +55,22 @@ Implemented and verified:
   authenticated operator policy/kill-switch/approval/audit APIs and CLI
   commands. Policies, approvals, actions and audit survive restarts. No OS
   firewall or real host/network change is made anywhere.
+- **M7 mitigation orchestration, retry and recovery (simulation-only):** the
+  backend is the central lifecycle authority for registered mitigation
+  operations, with explicit validated states (`requested`, `policy_validation`,
+  `awaiting_approval`, `approved`, `rejected`, `ready`, `executing`,
+  `succeeded`, `failed`, `cancelled`, `recovery_required`, `recovered`),
+  per-agent attempt ownership, idempotent claims, explicit result reports,
+  transient-only retries with exponential backoff and attempt limits,
+  persistent retry metadata, and startup/timeout recovery detection that never
+  assumes interrupted work succeeded. Agents remain the sole executors of local
+  **simulated** blocks; they register actions, claim attempts only after a fresh
+  policy/approval check, report outcomes only after local persistence, reconcile
+  interrupted work, and mirror lifecycle transitions to the audit outbox.
+  Operator APIs and CLI add operation inspection, cancellation, retries,
+  explicit recovery decisions, and lifecycle history.
 
-Not started yet (Phase 2): dashboard and frontend (M7+). No firewall is
+Not started yet (Phase 2): dashboard and frontend (M8+). No firewall is
 modified anywhere.
 
 ## How the pieces fit together
@@ -73,7 +87,8 @@ modified anywhere.
             |  HTTP/JSON + Bearer API key (loopback dev)       |
             |  register, heartbeat, detections, signed reports,|
             |  shared-report sync + origin public-key lookup,  |
-            |  fresh policy fetch, approvals + audit outbox    |
+            |  fresh policy fetch, approvals + audit outbox,   |
+            |  operation register/claim/result/reconcile       |
             +-------------------------+-------------------------+
                                       v
                          +----------------------------------+
@@ -96,7 +111,8 @@ modified anywhere.
                          | SQLite runtime/aegis.db          |
                          | nodes, events, detections,       |
                          | threat_reports, approvals,       |
-                         | mitigation audit mirror          |
+                         | mitigation audit mirror,         |
+                         | operations/attempts/transitions  |
                          +----------------------------------+
 ```
 
@@ -157,6 +173,7 @@ AegisMesh-Prototype/
 |   |   |-- intel.py            # sync shared reports, re-verify, quarantine, cursor
 |   |   |-- policy.py           # local policy validation and ordered gate evaluation
 |   |   |-- mitigation.py       # local mitigation store, approvals, simulated execution, audit outbox
+|   |   |-- orchestration.py    # M7 operation register/claim/execute/report/reconcile loop
 |   |   |-- identity.py         # seed loading, key generation, atomic storage
 |   |   |-- local_state.py      # SQLite key/value state cache
 |   |   |-- logging_config.py   # UTC logging without credentials
@@ -170,17 +187,18 @@ AegisMesh-Prototype/
 |   |   |   |-- routes_agent.py # register, heartbeat, policy, identity lookup, detections
 |   |   |   |-- routes_detections.py # GET /api/v1/detections...
 |   |   |   |-- routes_threat_reports.py # submission, shared sync + report reads
-|   |   |   |-- routes_mitigation.py # agent approval requests/reads + audit outbox ingest
-|   |   |   |-- routes_operator.py # operator policy, kill switch, approvals, audit reads
+|   |   |   |-- routes_mitigation.py # agent approvals/audit + operation register/claim/result/reconcile
+|   |   |   |-- routes_operator.py # operator policy, kill switch, approvals, audit, operations/recovery
 |   |   |   `-- routes_health.py
 |   |   |-- services/
 |   |   |   |-- audit.py        # append-only event rows
 |   |   |   |-- detections.py   # idempotent ingest, conflict checks, reads
 |   |   |   |-- mitigation.py   # approvals, idempotent audit mirror, reads
+|   |   |   |-- orchestration.py # M7 lifecycle/attempt/retry/recovery authority
 |   |   |   |-- threat_reports.py # verify, persist, reads + shared-report cursor
 |   |   |   `-- nodes.py        # policies, kill switch, registration, heartbeat, seeding
-|   |   |-- cli.py              # init-db, seed/list/read commands + policy, approvals, audit
-|   |   |-- models.py           # Node, Event, Detection, ThreatReport, MitigationApproval, MitigationAuditEvent
+|   |   |-- cli.py              # init-db, seed/list/read + policy, approvals, audit, operations/recovery
+|   |   |-- models.py           # Node, Event, Detection, ThreatReport, MitigationApproval, MitigationAuditEvent, MitigationOperation/Attempt/Transition
 |   |   `-- ...
 |   `-- tests/
 |-- packages/
@@ -190,6 +208,7 @@ AegisMesh-Prototype/
 |       |   |-- crypto.py       # Ed25519 key, signing and verification helpers
 |       |   |-- threat_reports.py # shared hash/sign/verify for report payloads
 |       |   |-- mitigation.py   # policy/kill-switch/approval/audit and simulated-action contracts
+|       |   |-- mitigation_lifecycle.py # M7 lifecycle graph, operation/attempt/retry/recovery contracts
 |       |   `-- models.py       # FlowRecord, DetectionReport, ThreatReport, PolicySnapshot contracts
 |       `-- tests/
 |-- samples/pcap/               # deterministic SYNTHETIC demo captures
@@ -580,10 +599,184 @@ events; operator reads are global with optional `node`/`status`/`action` and
 | `POST /api/v1/operator/mitigation/approvals/{action_id}/decision` | operator token | Approve or reject one pending action |
 | `GET /api/v1/operator/mitigation/audit` | operator token | List mirrored agent mitigation audit events |
 
-Backend tables added with `create_all()`: `mitigation_approvals` and
-`mitigation_audit_events` (in addition to the existing policy columns on
-`nodes`). No existing column is altered and the backend never executes or
-evaluates another agent's mitigation decision.
+M6 tables added: `mitigation_approvals` and `mitigation_audit_events` (in
+addition to the existing policy columns on `nodes`). M7 tracks the cumulative
+schema in transactional migrations (see the M7 section below). No existing
+column is altered and the backend never executes another agent's mitigation
+action.
+
+### Central mitigation orchestration, retries and recovery (M7)
+
+M7 keeps mitigation **simulation-only** while adding a central backend
+lifecycle authority and safe recovery around the M6 agent executor. Agents
+still decide locally and remain the only code that writes a simulated block;
+the backend tracks every registered operation, its attempts, retry metadata,
+recovery observations and audited lifecycle transitions.
+
+#### Operations and lifecycle states
+
+Every actionable M6 local action is registered once, idempotently, as a
+`mitigation_operation` bound to its `action_id`, `decision_id`, `report_id`,
+node, threat indicator, action type and decision policy version. Duplicate
+registration with identical content returns the existing operation
+(`duplicate=true`); conflicting content returns `409 operation_conflict`, and a
+second operation for the same node/action type/indicator returns
+`409 operation_duplicate_indicator`.
+
+The explicit lifecycle states are:
+
+`requested → policy_validation → awaiting_approval | approved | ready |
+rejected | cancelled | failed`, then `awaiting_approval → approved | rejected`,
+`approved → ready | rejected`, `ready → executing`, `executing → succeeded |
+failed | recovery_required`, `failed → ready` (safe retry/requeue),
+`recovery_required → recovered | ready | failed | cancelled`, and
+`recovered` terminal. `succeeded`, `rejected`, `cancelled` and `recovered` are
+terminal. Every legal transition is validated by the shared contract graph,
+stamped with a UTC timestamp and actor, persisted in
+`mitigation_lifecycle_transitions`, and mirrored as an audit
+`mitigation.lifecycle_transition` event. Illegal transitions are rejected.
+
+An agent cycle (`mitigate`) now:
+
+1. refreshes approvals and fetches a fresh authenticated policy snapshot;
+2. persists local M6 decisions/actions (auto actions are deferred, not executed
+   inline);
+3. registers actionable local actions as backend operations;
+4. claims an attempt for an `approved`/`ready`/retryable-eligible action only
+   through `POST .../claim`, which atomically re-verifies node ownership,
+   current lifecycle state, fresh `policy_version == node.policy_version`,
+   kill switch, `off` mode, allowlist, approval binding/status, retry budget,
+   backoff and duplicate-execution prevention;
+5. executes the local **simulated** block/journal write atomically, then
+   reports the explicit attempt result;
+6. reconciles any `executing` or `recovery_required` operation using persisted
+   local evidence, and uploads the audit outbox.
+
+A granted claim/acknowledgment is never treated as success: only an explicit
+`result` report moves an attempt to `succeeded`/`failed`/`uncertain`. If a
+transport loss or crash happens after a claim or local write, the next cycle
+reconciles from persisted state instead of blindly re-executing. Local agent
+state stays in `mitigation.sqlite3`, which upgrades its M6 schema in place
+(versions 1→2) with `operation_links`, `local_attempts`,
+`local_lifecycle_transitions` and a `cancelled` action status while preserving
+all M6 rows.
+
+#### Safe retries and failure classes
+
+Attempt results require an explicit outcome (`succeeded`, `failed` with
+`failure_class` `transient`/`permanent`, or `uncertain` with evidence/block
+binding rules). Exact report/reconcile replays are idempotent
+(`duplicate=true`); conflicting reports on the same attempt return
+`409 attempt_result_conflict`.
+
+- `transient` failures become retry-eligible while `attempt_count <
+  max_attempts`, with exponential backoff (`base * 2^(attempt-1)`, capped at
+  `max_backoff`) persisted in retry metadata (`next_retry_at`,
+  `last_backoff_seconds`, `last_failure_class`, `last_failure_code`). Claims
+  inside backoff are denied without creating an attempt.
+- `permanent` failures and exhausted-budget failures are never automatically
+  retried (`retry_eligible=false`).
+- `uncertain` outcomes or interrupted operations move to `recovery_required`
+  and are never retried automatically.
+- Rejected/cancelled/succeeded/recovered operations can never be retried.
+  Operator `retry` explicitly requeues a `failed` operation only when it is
+  retry-eligible, within budget and past backoff.
+- Every retry/recovery attempt re-runs the same fresh policy version, kill
+  switch, `off`-mode, allowlist, approval-binding and local stored-report
+  actionability checks. Changing policy, enabling the kill switch, rejecting
+  an approval or tampering with stored intelligence blocks execution.
+- A claim denial is returned as HTTP `200` with `claim_granted=false` and a
+  stable `reason_code` (for example `stale_policy`, `kill_switch`, `mode_off`,
+  `allowlisted`, `approval_pending`, `approval_rejected`,
+  `approval_binding_mismatch`, `retry_limit_reached`, `retry_backoff_pending`,
+  `operation_executing`, `already_succeeded`, `operation_cancelled`).
+
+#### Recovery
+
+On backend startup any lingering `executing` operation is moved to
+`recovery_required` (`backend_restart`) with its active attempt marked
+`uncertain`; stale executions also transition on configurable timeout
+(`execution_timeout`). An interrupted action is never assumed successful.
+Agents reconcile `executing`/`recovery_required` operations against durable
+local simulated block/attempt rows (`succeeded`, `failed`, `not_executed` or
+`uncertain`) and report observations only; observations may refine an initial
+`uncertain` observation once, while conflicting concrete observations are
+rejected with `409 recovery_observation_conflict`. Operators then choose an
+explicit permitted recovery action:
+
+| Decision | Requirement | Result |
+|---|---|---|
+| `confirm_succeeded` | observed `succeeded` with a valid local `block_id` | `recovered` (attempt marked `succeeded`) |
+| `requeue` | observed `not_executed`/`failed` and attempt budget remains | `ready` (retryable) |
+| `mark_failed` | observed not `succeeded` | `failed` (permanent unless requeued later) |
+| `cancel` | always permitted in recovery | `cancelled` |
+
+Recovery decisions are audited lifecycle transitions. A `cancelled` operation
+is reflected to the agent on its next cycle and no local block is created.
+
+#### Operator/agent M7 commands and configuration
+
+```powershell
+# Agent side: cycles now register/claim/execute/report and reconcile centrally.
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a
+.\.venv\Scripts\python.exe -m aegis_agent show-mitigations --name node-a
+
+# Backend CLI (direct DB access) for M7 operations
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-operations --node node-a
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-operations --state recovery_required
+.\.venv\Scripts\python.exe -m aegis_backend.cli show-operation --action-id <action_id>
+.\.venv\Scripts\python.exe -m aegis_backend.cli cancel-operation --action-id <action_id> --reason "not needed"
+.\.venv\Scripts\python.exe -m aegis_backend.cli retry-operation --action-id <action_id> --reason "transient fault cleared"
+.\.venv\Scripts\python.exe -m aegis_backend.cli recover-operation --action-id <action_id> --decision confirm_succeeded --reason "local block verified"
+
+# HTTP operator API
+Invoke-RestMethod -Headers $headers "http://127.0.0.1:8000/api/v1/operator/mitigation/operations?node=node-a&state=failed" | Format-List
+Invoke-RestMethod -Headers $headers "http://127.0.0.1:8000/api/v1/operator/mitigation/operations/<action_id>" | Format-List
+Invoke-RestMethod -Headers $headers "http://127.0.0.1:8000/api/v1/operator/mitigation/operations/<action_id>/transitions" | Format-List
+Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json `
+  -Uri http://127.0.0.1:8000/api/v1/operator/mitigation/operations/<action_id>/retry `
+  -Body '{"reason":"transient fault cleared"}' | Format-List
+Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json `
+  -Uri http://127.0.0.1:8000/api/v1/operator/mitigation/operations/<action_id>/cancel `
+  -Body '{"reason":"not needed"}' | Format-List
+Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json `
+  -Uri http://127.0.0.1:8000/api/v1/operator/mitigation/operations/<action_id>/recovery-decision `
+  -Body '{"decision":"requeue","reason":"safe to retry"}' | Format-List
+```
+
+M7 retry/recovery configuration is bounded through environment settings (see
+`.env.example`): `AEGIS_MITIGATION_MAX_ATTEMPTS` (default 3, 1–10),
+`AEGIS_MITIGATION_RETRY_BACKOFF_SECONDS` (default 5),
+`AEGIS_MITIGATION_RETRY_MAX_BACKOFF_SECONDS` (default 300) and
+`AEGIS_MITIGATION_EXECUTION_TIMEOUT_SECONDS` (default 60). For isolated tests
+and demos only, the agent supports fault injection through
+`AEGIS_SIMULATED_FAILURE_CLASS` (`transient`/`permanent`/`uncertain`) and
+`AEGIS_SIMULATED_FAILURE_CODE`; it only changes the simulated attempt outcome.
+
+#### M7 API summary
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `POST /api/v1/agent/mitigation/operations` | node bearer key | Idempotently register a validated local action's operation |
+| `GET /api/v1/agent/mitigation/operations` | node bearer key | List the node's operations (optional `state`) |
+| `GET /api/v1/agent/mitigation/operations/{action_id}` | node bearer key | Operation detail with attempts and transitions |
+| `POST /api/v1/agent/mitigation/operations/{action_id}/claim` | node bearer key | Atomically claim/deny one execution attempt |
+| `POST /api/v1/agent/mitigation/operations/{action_id}/attempts/{attempt_id}/result` | node bearer key | Report explicit attempt outcome/evidence |
+| `POST /api/v1/agent/mitigation/operations/{action_id}/reconcile` | node bearer key | Report observed state for an interrupted attempt |
+| `GET /api/v1/operator/mitigation/operations` | operator token | List operations (`node`, `state`, `limit`) |
+| `GET /api/v1/operator/mitigation/operations/{action_id}` | operator token | Per-agent status, attempts, transitions, permitted recovery actions |
+| `GET /api/v1/operator/mitigation/operations/{action_id}/transitions` | operator token | Lifecycle audit history |
+| `POST /api/v1/operator/mitigation/operations/{action_id}/cancel` | operator token | Cancel an eligible operation (idempotent replay) |
+| `POST /api/v1/operator/mitigation/operations/{action_id}/retry` | operator token | Requeue an eligible failed operation |
+| `POST /api/v1/operator/mitigation/operations/{action_id}/recovery-decision` | operator token | Explicit recovery decision (`confirm_succeeded`/`requeue`/`mark_failed`/`cancel`) |
+
+Backend persistence is upgraded by ordered, transactional, repeatable
+migrations tracked in `schema_migrations`: migration 1 captures the M1–M6
+schema and migration 2 adds `mitigation_operations`,
+`mitigation_operation_attempts` and `mitigation_lifecycle_transitions` without
+altering existing M6 data. A failing migration rolls back completely and leaves
+its version unrecorded so restart can retry safely. M6 approval routes,
+statuses and evaluation precedence remain intact.
 
 ### Evaluate rule and ML behaviour on the synthetic samples
 
@@ -882,9 +1075,10 @@ protocol errors abort synchronization.
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Current result: **169 passed** (contracts 46, backend 43, agent 80; the
+Current result: **197 passed** (contracts 51, backend 54, agent 92; the
 pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84, the pre-M5
-baseline was 119 and the pre-M6 baseline was 143 tests). Coverage includes:
+baseline was 119, the pre-M6 baseline was 143 and the pre-M7 baseline was 169
+tests). Coverage includes:
 
 - Detection contracts: ML/rule disposition validation, ML feature schema,
   forbidden confidence field.
@@ -957,6 +1151,31 @@ baseline was 119 and the pre-M6 baseline was 143 tests). Coverage includes:
   sync/binding verification failures, runtime policy-cache rejection, CLI exit
   codes and new-identity state cleanup, a real-backend three-agent independent
   policy flow, and proof that execution never invokes OS/firewall primitives.
+- M7 contracts (5 tests): every lifecycle state is represented, exhaustive
+  legal/illegal transition graph matrix, strict operation/decision validation
+  with actionable IP requirements, explicit attempt result/reconcile evidence
+  validation, and strict retry metadata/recovery decision contracts.
+- M7 backend (11 tests): validated/idempotent operation registration and audit,
+  approval sync/claim policy gates, rejection and missing-approval handling,
+  independent per-agent ownership/outcomes, transient retry/backoff/operator
+  retry/idempotency/exhaustion, permanent failure non-retry, uncertain
+  observation refinement and recovery decisions, report/reconcile/conflict
+  guards, cancellation, execution timeout and backend-restart recovery,
+  operator authz/fail-closed routes, policy/kill-switch rechecks before claims,
+  and M6-only database upgrade/row preservation with repeatable atomic
+  migrations.
+- M7 agent (12 tests): full auto register→claim→simulate→report→audit flow and
+  idempotent repeat, approval wait/approve/reject/operator-cancel lifecycle,
+  transient failure backoff/restart/persisted retry then success, permanent
+  failure non-retry, uncertain outcome plus reconciliation and operator requeue,
+  disconnect after local execution reporting on reconnect, lost claim response
+  reconciling as not executed then requeue, kill-switch change during
+  orchestration, stale-policy claim denial without attempt leak, backend
+  restart recovery requiring explicit `confirm_succeeded`, local M6→M7 schema
+  upgrade/rollback/repeatability, agent CLI output and deferred sync-error exit
+  codes, and an isolated real Uvicorn + three-agent-process integration test
+  covering replay/report/sync/independent auto vs approval execution,
+  lifecycle transition order and secret redaction.
 
 Live three-process M3 verification was also run with real Uvicorn and three
 agent processes: all four rules produced detections owned by the expected
@@ -1002,14 +1221,33 @@ restart preserving policies, approvals, kill-switch state and local state;
 repeat cycles after restart remaining idempotent; and absence of operator token
 or seed API keys from logs/outputs.
 
+Live M7 verification (`runtime/m7_live/verify_m7.py` against a real Uvicorn
+backend, an isolated `runtime/m7_live/run/` database/runtime and real
+`node-a`/`node-b`/`node-c` CLI processes) passed **152 checks** covering:
+auto operation register/claim/execute/report and deterministic lifecycle
+transitions; approval wait/approve/execute; idempotent repeat cycles with no new
+attempts, blocks, transitions or audit; transient failure, exponential backoff
+claim denial without an attempt, persisted retry metadata, operator CLI
+`retry-operation`, then success on attempt 2; kill switch enabled after
+approval blocking claims and creating no block, audited once, then disabling
+and executing; operator CLI `cancel-operation` reflected locally with no
+block; uncertain outcome moving to `recovery_required`, agent reconciliation
+to `not_executed`, operator CLI `recover-operation --decision requeue`, then
+successful attempt 2; lifecycle transition mirror/event count consistency (47
+transitions); backend restart preserving operations/attempts/transitions/local
+blocks and remaining idempotent; invalid retry/recovery/auth rejections; and
+operator-token/seed-key absence from backend logs, backend SQLite and all
+local mitigation stores.
+
 ## Why it is built this way
 
 - **Database choice.** Docker Desktop and PostgreSQL are not installed on this
   machine, so the approved environment gate resolved to persistent SQLite
   through SQLAlchemy. Models use portable SQLAlchemy types; setting
   `AEGIS_DATABASE_URL` to a `postgresql+psycopg://...` URL switches the same
-  schema to PostgreSQL. Tables are created with `Base.metadata.create_all()`;
-  Alembic migrations are deferred for the hackathon.
+  schema to PostgreSQL. Tables are created idempotently and M7 records ordered
+  schema migrations in `schema_migrations`; Alembic is deferred for the
+  hackathon.
 - **API keys at rest.** A node API key is a random 256-bit token, not a
   user-chosen password. It is stored only as `SHA-256(key)` and looked up by
   hash, so the raw key exists only in seed/identity files. Fast hashing is
@@ -1088,11 +1326,14 @@ or seed API keys from logs/outputs.
   there is no unblock/expiry/revocation command, no corroboration or reputation
   threshold, and no automatic execution on a timer (an operator/agent invokes
   `mitigate`).
-- No Alembic migrations, no rate limiting, no TLS termination and no
-  multi-worker deployment. SQLite writes serialize, which is acceptable for
-  local agents. `create_all()` adds new tables (`detections`,
-  `threat_reports`, `mitigation_approvals`, `mitigation_audit_events`) to an
-  existing runtime database but will not alter existing columns.
+- No Alembic, no rate limiting, no TLS termination and no multi-worker
+  deployment. M7 adds small ordered transactional migrations tracked in
+  `schema_migrations` (M1–M6 baseline, then M7 operations/attempts/transitions),
+  and the local `mitigation.sqlite3` store upgrades its M6 schema in place
+  (versions 1→2) while preserving rows. These migrations use idempotent DDL and
+  will not alter existing M6 columns; older binaries should not open a database
+  after M7 tables have been added if they assume a fixed schema. SQLite writes
+  serialize, which is acceptable for local agents.
 - The general detection and threat-report read endpoints are unauthenticated in
   this local prototype; submissions, shared-intelligence sync and node identity
   lookup require an agent API key. Anyone who can reach the backend can still
@@ -1165,15 +1406,31 @@ or seed API keys from logs/outputs.
   `received_at` ordering, which is stable for SQLite storage but is not a
   distributed snapshot across multiple backend workers.
 - **M6 local/policy semantics.** Mitigation is local-authoritative in each
-  agent's `mitigation.sqlite3`; the backend mirrors audit events and store
-  approvals but never evaluates another agent's policy or executes actions.
-  Audit upload drains up to 500 pending events per cycle and retains failures
-  for retry; deferred approval-sync/audit errors surface in the `mitigate`
-  result and exit code. Approvals are operator-explicit per action and still
-  gated by the fresh policy on execution; binding mismatches or tampered
-  approval records are rejected fail-closed. There is no local agent approval
-  command, no approval/audit retention policy, and no approval UI. M6 also stops
-  before the dashboard/frontend; no real firewall is modified.
+  agent's `mitigation.sqlite3` for policy decisions and simulated writes; the
+  backend mirrors audit events, stores approvals and (from M7) coordinates
+  operation lifecycle/attempt state but never executes actions or modifies a
+  host. Audit upload drains up to 500 pending events per cycle and retains
+  failures for retry; deferred approval-sync/audit errors surface in the
+  `mitigate` result and exit code. Approvals are operator-explicit per action
+  and still gated by the fresh policy on execution; binding mismatches or
+  tampered approval records are rejected fail-closed. There is no local agent
+  approval command, no approval/audit retention policy, and no approval UI.
+  No real firewall is modified.
+- **M7 orchestration/recovery semantics.** Lifecycle progress is driven by
+  agent `mitigate` cycles and operator/API interactions; there is no background
+  worker, push channel or automatic timer, so retries after backoff and
+  recovery reconciliation occur on the next agent cycle. Timeout detection runs
+  at startup and opportunistically during operation API activity. The backend
+  coordinates the lifecycle and owns retry/backoff/recovery authority, while
+  the agent remains the only simulated-block executor; local persisted block
+  rows are trusted as the agent's evidence for recovery observations (a fully
+  compromised agent could lie about its simulated block, though M6 local gates
+  still apply before execution). Policy snapshots and operation/approval
+  records are authenticated by node bearer keys/shared operator token over
+  loopback HTTP rather than individually signed, and no multi-worker or
+  distributed locking is provided. Operator recovery decisions are explicit
+  and never auto-confirm interrupted work. M7 remains simulation-only and stops
+  before the dashboard/frontend.
 
 ## M5 implementation notes
 
@@ -1229,3 +1486,49 @@ or seed API keys from logs/outputs.
   agent CLI processes through all three policy modes, approval, kill switch,
   audit mirror, restart persistence, idempotent repeats and secret-redaction
   checks without touching the preserved default `runtime/` state.
+
+## M7 implementation notes
+
+- **Backend lifecycle authority.** `backend/aegis_backend/services/orchestration.py`
+  owns operation registration, lifecycle transition validation/persistence,
+  claim gating, result reporting, reconciliation, retry/backoff, cancellation
+  and recovery decisions; shared enums/graph/models live in
+  `packages/aegis_contracts/aegis_contracts/mitigation_lifecycle.py`. Every
+  transition is append-only in `mitigation_lifecycle_transitions` and mirrored
+  as a general backend `Event` (`mitigation.lifecycle_transition`) for
+  consistent operator audit queries.
+- **Claim-time safety gates.** Claim is a single transactional decision. It
+  validates node ownership, active state, exact policy version freshness,
+  kill switch/off/allowlist, approval binding/status and retry budget/backoff;
+  denied claims return `claim_granted=false` with a reason code and create no
+  attempt. Replaying the currently claimed attempt is idempotent
+  (`already_claimed`) while a different attempt on an executing operation is
+  denied (`operation_executing`), preventing duplicate execution.
+- **Agent journaling and recovery evidence.** `agent/aegis_agent/orchestration.py`
+  journals a pending local attempt before sending a claim, discards it when
+  the claim is denied or transport fails, and writes the simulated block and
+  attempt outcome in the same local SQLite transaction. Result uploads mark
+  local attempts synchronized only after the backend confirms; any pending
+  outcome is reported or reconciled on the next cycle. `_observe_local`
+  treats a persisted simulated block as `succeeded`, a recorded failed attempt
+  as `failed`, and an unexecuted/interrupted row as `not_executed`, so a lost
+  response or crash never causes blind re-execution.
+- **Startup and timeout recovery.** `main.py` runs
+  `recover_incomplete_operations()` during lifespan startup, and stale
+  executing operations are detected on claim/report/reconcile. Both mark the
+  active attempt `uncertain`, clear retry eligibility and transition to
+  `recovery_required` with an audited reason (`backend_restart`,
+  `execution_timeout`). Only an operator recovery decision can resolve them.
+- **Migration runner.** `backend/aegis_backend/db.py` records applied versions
+  in `schema_migrations`, wraps each migration in a transaction (including the
+  version marker) and treats the pre-existing M1–M6 schema as baseline
+  migration 1; migration 2 creates the M7 tables with idempotent guards. The
+  local agent store has an equivalent `schema_migrations` ledger for M6
+  baseline and M7 local tables, with rollback-on-failure tests.
+- **Isolated verification.** `agent/tests/test_orchestration.py` contains an
+  isolated real-process test that starts Uvicorn on a free loopback port with a
+  temporary database/runtime and drives `node-a`/`node-b`/`node-c` CLI
+  processes through replay/report/sync/mitigate/approval and verifies lifecycle
+  history and secret redaction; a separate live verification run under the
+  gitignored `runtime/m7_live/` directory exercises retry, kill switch, crash
+  recovery and restart flows against real processes.

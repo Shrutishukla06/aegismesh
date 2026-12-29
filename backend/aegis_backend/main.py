@@ -37,7 +37,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         configure_logging(resolved_settings.log_level)
         engine = create_db_engine(resolved_settings.database_url)
         init_db(engine)
-        app.state.session_factory = create_session_factory(engine)
+        session_factory = create_session_factory(engine)
+        app.state.session_factory = session_factory
+        # M7 startup recovery: interrupted EXECUTING operations require an
+        # explicit recovery decision; they are never assumed successful.
+        from aegis_backend.services.orchestration import recover_incomplete_operations
+
+        with session_factory() as recovery_session:
+            recovered = recover_incomplete_operations(recovery_session)
+            recovery_session.commit()
+        if recovered:
+            logger.warning(
+                "Marked %d interrupted mitigation operation(s) recovery_required",
+                len(recovered),
+            )
         logger.info(
             "%s %s started (database_backend=%s, environment=%s)",
             resolved_settings.app_name,

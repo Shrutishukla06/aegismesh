@@ -213,6 +213,18 @@ def decide_approval(
         },
     )
     session.flush()
+    # M7 hook: lazily advance an existing central operation awaiting approval.
+    # Imported locally to avoid a mitigation <-> orchestration import cycle.
+    from aegis_backend.services.orchestration import sync_operation_for_approval_decision
+
+    sync_operation_for_approval_decision(
+        session,
+        row,
+        target_status=target,
+        actor_id=actor_id,
+        reason=payload.reason,
+        now=timestamp,
+    )
     return row, True
 
 

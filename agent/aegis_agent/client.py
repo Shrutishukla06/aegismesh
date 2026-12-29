@@ -16,6 +16,8 @@ from aegis_contracts import (
     ApprovalRecord,
     ApprovalRequestCreate,
     ApprovalStatus,
+    AttemptResultRequest,
+    AttemptResultResponse,
     DetectionIngestResponse,
     DetectionRecord,
     DetectionReport,
@@ -23,7 +25,16 @@ from aegis_contracts import (
     HeartbeatResponse,
     MitigationAuditEventCreate,
     MitigationAuditIngestResponse,
+    MitigationLifecycleState,
+    MitigationOperationCreate,
+    MitigationOperationDetail,
+    MitigationOperationIngestResponse,
+    MitigationOperationRecord,
     NodePublicIdentity,
+    OperationClaimRequest,
+    OperationClaimResponse,
+    OperationReconcileRequest,
+    OperationReconcileResponse,
     PolicySnapshot,
     SignedThreatReport,
     ThreatReportIngestResponse,
@@ -358,6 +369,112 @@ class BackendClient:
         except ValidationError as exc:
             raise BackendProtocolError(
                 "Backend mitigation audit response failed validation."
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # M7 central mitigation operation orchestration
+    # ------------------------------------------------------------------
+
+    def create_operation(
+        self, payload: MitigationOperationCreate
+    ) -> MitigationOperationIngestResponse:
+        body = self._post_json(
+            "/api/v1/agent/mitigation/operations",
+            payload.model_dump(mode="json"),
+        )
+        try:
+            return MitigationOperationIngestResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend mitigation operation response failed validation."
+            ) from exc
+
+    def list_operations(
+        self,
+        *,
+        state: MitigationLifecycleState | str | None = None,
+        limit: int = 500,
+    ) -> list[MitigationOperationRecord]:
+        params: dict[str, object] = {"limit": limit}
+        if state is not None:
+            parsed = (
+                state.value
+                if isinstance(state, MitigationLifecycleState)
+                else MitigationLifecycleState(state).value
+            )
+            params["state"] = parsed
+        body = self._get_json("/api/v1/agent/mitigation/operations", params=params)
+        if not isinstance(body, list):
+            raise BackendProtocolError("Backend returned a non-list JSON response.")
+        try:
+            return [MitigationOperationRecord.model_validate(item) for item in body]
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend mitigation operation list failed validation."
+            ) from exc
+
+    def get_operation(self, action_id: UUID | str) -> MitigationOperationDetail:
+        encoded = quote(str(action_id), safe="")
+        body = self._get_json(f"/api/v1/agent/mitigation/operations/{encoded}")
+        if not isinstance(body, dict):
+            raise BackendProtocolError("Backend returned a non-object JSON response.")
+        try:
+            return MitigationOperationDetail.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend mitigation operation detail failed validation."
+            ) from exc
+
+    def claim_operation(
+        self, action_id: UUID | str, payload: OperationClaimRequest
+    ) -> OperationClaimResponse:
+        encoded = quote(str(action_id), safe="")
+        body = self._post_json(
+            f"/api/v1/agent/mitigation/operations/{encoded}/claim",
+            payload.model_dump(mode="json"),
+        )
+        try:
+            return OperationClaimResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend mitigation operation claim response failed validation."
+            ) from exc
+
+    def report_attempt_result(
+        self,
+        action_id: UUID | str,
+        attempt_id: UUID | str,
+        payload: AttemptResultRequest,
+    ) -> AttemptResultResponse:
+        encoded_action = quote(str(action_id), safe="")
+        encoded_attempt = quote(str(attempt_id), safe="")
+        body = self._post_json(
+            (
+                f"/api/v1/agent/mitigation/operations/{encoded_action}"
+                f"/attempts/{encoded_attempt}/result"
+            ),
+            payload.model_dump(mode="json"),
+        )
+        try:
+            return AttemptResultResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend mitigation attempt result response failed validation."
+            ) from exc
+
+    def reconcile_operation(
+        self, action_id: UUID | str, payload: OperationReconcileRequest
+    ) -> OperationReconcileResponse:
+        encoded = quote(str(action_id), safe="")
+        body = self._post_json(
+            f"/api/v1/agent/mitigation/operations/{encoded}/reconcile",
+            payload.model_dump(mode="json"),
+        )
+        try:
+            return OperationReconcileResponse.model_validate(body)
+        except ValidationError as exc:
+            raise BackendProtocolError(
+                "Backend mitigation operation reconcile response failed validation."
             ) from exc
 
     def close(self) -> None:

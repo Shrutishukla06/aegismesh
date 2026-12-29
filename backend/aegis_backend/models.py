@@ -12,7 +12,17 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aegis_backend.db import Base
@@ -212,4 +222,147 @@ class MitigationAuditEvent(Base):
         return (
             f"MitigationAuditEvent(id={self.id!s}, node_id={self.node_id!s}, "
             f"action={self.action!r})"
+        )
+
+
+class SchemaMigration(Base):
+    """Applied backend schema migration marker (M7)."""
+
+    __tablename__ = "schema_migrations"
+
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    applied_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+class MitigationOperation(Base):
+    """Central orchestration record for one per-agent simulated action.
+
+    The backend coordinates lifecycle, approval linkage, retries and recovery;
+    it never executes a host change itself.  Only the owning agent can claim an
+    attempt and report its simulated outcome.
+    """
+
+    __tablename__ = "mitigation_operations"
+    __table_args__ = (
+        UniqueConstraint(
+            "node_id",
+            "action_type",
+            "threat_indicator",
+            name="uq_mitigation_operation_node_indicator",
+        ),
+        UniqueConstraint(
+            "current_attempt_id", name="uq_mitigation_operation_current_attempt"
+        ),
+    )
+
+    action_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    node_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("nodes.id"), nullable=False, index=True
+    )
+    decision_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    report_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    threat_indicator: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    action_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="simulated_block_ip"
+    )
+    policy_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    decision_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    approval_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    result_outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    current_attempt_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    current_attempt_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    retry_eligible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_backoff_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_failure_class: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    observed_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    observed_attempt_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    observed_block_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    observed_details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    execution_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self) -> str:
+        return (
+            f"MitigationOperation(action_id={self.action_id!s}, "
+            f"node_id={self.node_id!s}, state={self.state!r})"
+        )
+
+
+class MitigationOperationAttempt(Base):
+    """One durable execution attempt claimed for an operation."""
+
+    __tablename__ = "mitigation_operation_attempts"
+    __table_args__ = (
+        UniqueConstraint("operation_id", "attempt_number", name="uq_mitigation_attempt_number"),
+    )
+
+    attempt_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    operation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("mitigation_operations.action_id"), nullable=False, index=True
+    )
+    node_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("nodes.id"), nullable=False, index=True
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure_class: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    block_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+    def __repr__(self) -> str:
+        return (
+            f"MitigationOperationAttempt(attempt_id={self.attempt_id!s}, "
+            f"operation_id={self.operation_id!s}, status={self.status!r})"
+        )
+
+
+class MitigationLifecycleTransition(Base):
+    """Append-only central lifecycle audit record (M7)."""
+
+    __tablename__ = "mitigation_lifecycle_transitions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    operation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("mitigation_operations.action_id"), nullable=False, index=True
+    )
+    node_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("nodes.id"), nullable=False, index=True
+    )
+    previous_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    new_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+    def __repr__(self) -> str:
+        return (
+            f"MitigationLifecycleTransition(operation_id={self.operation_id!s}, "
+            f"{self.previous_state!r}->{self.new_state!r})"
         )

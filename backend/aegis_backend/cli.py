@@ -31,6 +31,14 @@ from aegis_backend.services.mitigation import (
     list_approval_records,
     list_mitigation_events,
 )
+from aegis_backend.services.orchestration import (
+    apply_recovery_decision,
+    cancel_operation,
+    expire_stale_executing_operations,
+    list_operation_records,
+    operation_detail,
+    retry_operation,
+)
 from aegis_backend.services.nodes import (
     get_node_public_identity,
     node_status,
@@ -46,8 +54,11 @@ from aegis_contracts import (
     ApprovalDecisionRequest,
     ApprovalStatus,
     KillSwitchRequest,
+    MitigationLifecycleState,
+    MitigationRecoveryDecision,
     PolicyMode,
     PolicyUpdateRequest,
+    RecoveryDecisionRequest,
 )
 
 
@@ -323,6 +334,119 @@ def _cmd_list_mitigation_audit(settings: Settings, args: argparse.Namespace) -> 
         engine.dispose()
 
 
+def _parse_uuid(value: str, label: str) -> UUID | None:
+    try:
+        return UUID(value)
+    except ValueError:
+        print(f"invalid --{label} UUID: {value}", file=sys.stderr)
+        return None
+
+
+def _cmd_list_operations(settings: Settings, args: argparse.Namespace) -> int:
+    engine, session = _open_session(settings)
+    try:
+        if expire_stale_executing_operations(session, settings):
+            session.commit()
+        records = list_operation_records(
+            session,
+            node_name=args.node,
+            state=(
+                MitigationLifecycleState(args.state) if args.state else None
+            ),
+            limit=args.limit,
+        )
+        _print_json([record.model_dump(mode="json") for record in records])
+        return 0
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_show_operation(settings: Settings, args: argparse.Namespace) -> int:
+    action_id = _parse_uuid(args.action_id, "action-id")
+    if action_id is None:
+        return 2
+    engine, session = _open_session(settings)
+    try:
+        if expire_stale_executing_operations(session, settings):
+            session.commit()
+        detail = operation_detail(session, action_id)
+        _print_json(detail.model_dump(mode="json"))
+        return 0
+    except APIError as exc:
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_cancel_operation(settings: Settings, args: argparse.Namespace) -> int:
+    action_id = _parse_uuid(args.action_id, "action-id")
+    if action_id is None:
+        return 2
+    engine, session = _open_session(settings)
+    try:
+        result = cancel_operation(
+            session, action_id, actor_id=args.actor, reason=args.reason
+        )
+        session.commit()
+        _print_json(result.model_dump(mode="json"))
+        return 0
+    except APIError as exc:
+        session.rollback()
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_retry_operation(settings: Settings, args: argparse.Namespace) -> int:
+    action_id = _parse_uuid(args.action_id, "action-id")
+    if action_id is None:
+        return 2
+    engine, session = _open_session(settings)
+    try:
+        result = retry_operation(
+            session, action_id, actor_id=args.actor, reason=args.reason
+        )
+        session.commit()
+        _print_json(result.model_dump(mode="json"))
+        return 0
+    except APIError as exc:
+        session.rollback()
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def _cmd_recover_operation(settings: Settings, args: argparse.Namespace) -> int:
+    action_id = _parse_uuid(args.action_id, "action-id")
+    if action_id is None:
+        return 2
+    engine, session = _open_session(settings)
+    try:
+        payload = RecoveryDecisionRequest(
+            decision=MitigationRecoveryDecision(args.decision), reason=args.reason
+        )
+        result = apply_recovery_decision(
+            session, action_id, payload, actor_id=args.actor
+        )
+        session.commit()
+        _print_json(result.model_dump(mode="json"))
+        return 0
+    except APIError as exc:
+        session.rollback()
+        print(f"{exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def _cmd_list_events(settings: Settings, args: argparse.Namespace) -> int:
     engine, session = _open_session(settings)
     try:
@@ -442,6 +566,50 @@ def build_parser() -> argparse.ArgumentParser:
     audit_parser.add_argument("--action", help="Filter by audit action.")
     audit_parser.add_argument("--limit", type=int, default=500)
 
+    operations_parser = subparsers.add_parser(
+        "list-operations",
+        help="Show M7 mitigation operations/lifecycle states as JSON.",
+    )
+    operations_parser.add_argument("--node", help="Filter by node name.")
+    operations_parser.add_argument(
+        "--state", choices=[state.value for state in MitigationLifecycleState]
+    )
+    operations_parser.add_argument("--limit", type=int, default=500)
+
+    operation_parser = subparsers.add_parser(
+        "show-operation",
+        help="Show one mitigation operation with attempts, transitions and recovery choices.",
+    )
+    operation_parser.add_argument("--action-id", required=True)
+
+    cancel_parser = subparsers.add_parser(
+        "cancel-operation", help="Cancel an eligible mitigation operation."
+    )
+    cancel_parser.add_argument("--action-id", required=True)
+    cancel_parser.add_argument("--reason")
+    cancel_parser.add_argument("--actor", default="operator")
+
+    retry_parser = subparsers.add_parser(
+        "retry-operation",
+        help="Requeue a failed operation within retry limits and backoff.",
+    )
+    retry_parser.add_argument("--action-id", required=True)
+    retry_parser.add_argument("--reason")
+    retry_parser.add_argument("--actor", default="operator")
+
+    recover_parser = subparsers.add_parser(
+        "recover-operation",
+        help="Apply an explicit recovery decision to a recovery-required operation.",
+    )
+    recover_parser.add_argument("--action-id", required=True)
+    recover_parser.add_argument(
+        "--decision",
+        choices=[decision.value for decision in MitigationRecoveryDecision],
+        required=True,
+    )
+    recover_parser.add_argument("--reason")
+    recover_parser.add_argument("--actor", default="operator")
+
     events_parser = subparsers.add_parser(
         "list-events", help="Show backend audit events (policy/approval/etc.) as JSON."
     )
@@ -475,6 +643,16 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_decide_approval(settings, args)
     if args.command == "list-mitigation-audit":
         return _cmd_list_mitigation_audit(settings, args)
+    if args.command == "list-operations":
+        return _cmd_list_operations(settings, args)
+    if args.command == "show-operation":
+        return _cmd_show_operation(settings, args)
+    if args.command == "cancel-operation":
+        return _cmd_cancel_operation(settings, args)
+    if args.command == "retry-operation":
+        return _cmd_retry_operation(settings, args)
+    if args.command == "recover-operation":
+        return _cmd_recover_operation(settings, args)
     if args.command == "list-events":
         return _cmd_list_events(settings, args)
     return 2

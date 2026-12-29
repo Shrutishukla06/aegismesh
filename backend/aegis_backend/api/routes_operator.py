@@ -7,7 +7,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from aegis_backend.api.deps import get_current_operator, get_db
+from aegis_backend.api.deps import get_app_settings, get_current_operator, get_db
+from aegis_backend.config import Settings
 from aegis_backend.models import Node
 from aegis_backend.services.mitigation import (
     approval_decision_response,
@@ -21,6 +22,15 @@ from aegis_backend.services.nodes import (
     set_node_kill_switch,
     update_node_policy,
 )
+from aegis_backend.services.orchestration import (
+    apply_recovery_decision,
+    cancel_operation,
+    expire_stale_executing_operations,
+    list_operation_records,
+    list_operation_transitions,
+    operation_detail,
+    retry_operation,
+)
 from aegis_contracts import (
     ApprovalDecisionRequest,
     ApprovalDecisionResponse,
@@ -28,8 +38,15 @@ from aegis_contracts import (
     ApprovalStatus,
     KillSwitchRequest,
     MitigationAuditEventRecord,
+    MitigationLifecycleState,
+    MitigationLifecycleTransitionRecord,
+    MitigationOperationDetail,
+    MitigationOperationRecord,
+    OperationMutationResponse,
+    OperationReasonRequest,
     PolicySnapshot,
     PolicyUpdateRequest,
+    RecoveryDecisionRequest,
 )
 
 router = APIRouter(prefix="/api/v1/operator", tags=["operator"])
@@ -116,3 +133,109 @@ def read_audit_events(
     return list_mitigation_events(
         session, node_name=node, action=action, limit=limit
     )
+
+
+def _expire_stale_operations(session: Session, settings: Settings) -> None:
+    if expire_stale_executing_operations(session, settings):
+        session.commit()
+
+
+@router.get(
+    "/mitigation/operations", response_model=list[MitigationOperationRecord]
+)
+def read_operations(
+    node: str | None = Query(default=None, max_length=64),
+    state: MitigationLifecycleState | None = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=500),
+    session: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+    _operator: str = Depends(get_current_operator),
+) -> list[MitigationOperationRecord]:
+    """List orchestration operations, optionally filtering failed/recovery states."""
+
+    _expire_stale_operations(session, settings)
+    return list_operation_records(
+        session, node_name=node, state=state, limit=limit
+    )
+
+
+@router.get(
+    "/mitigation/operations/{action_id}", response_model=MitigationOperationDetail
+)
+def read_operation_detail(
+    action_id: UUID,
+    session: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+    _operator: str = Depends(get_current_operator),
+) -> MitigationOperationDetail:
+    _expire_stale_operations(session, settings)
+    return operation_detail(session, action_id)
+
+
+@router.post(
+    "/mitigation/operations/{action_id}/cancel",
+    response_model=OperationMutationResponse,
+)
+def cancel_action_operation(
+    action_id: UUID,
+    payload: OperationReasonRequest | None = None,
+    session: Session = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> OperationMutationResponse:
+    result = cancel_operation(
+        session,
+        action_id,
+        actor_id=operator,
+        reason=None if payload is None else payload.reason,
+    )
+    session.commit()
+    return result
+
+
+@router.post(
+    "/mitigation/operations/{action_id}/retry",
+    response_model=OperationMutationResponse,
+)
+def retry_action_operation(
+    action_id: UUID,
+    payload: OperationReasonRequest | None = None,
+    session: Session = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> OperationMutationResponse:
+    result = retry_operation(
+        session,
+        action_id,
+        actor_id=operator,
+        reason=None if payload is None else payload.reason,
+    )
+    session.commit()
+    return result
+
+
+@router.post(
+    "/mitigation/operations/{action_id}/recovery-decision",
+    response_model=OperationMutationResponse,
+)
+def decide_operation_recovery(
+    action_id: UUID,
+    payload: RecoveryDecisionRequest,
+    session: Session = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> OperationMutationResponse:
+    result = apply_recovery_decision(
+        session, action_id, payload, actor_id=operator
+    )
+    session.commit()
+    return result
+
+
+@router.get(
+    "/mitigation/operations/{action_id}/transitions",
+    response_model=list[MitigationLifecycleTransitionRecord],
+)
+def read_operation_transitions(
+    action_id: UUID,
+    session: Session = Depends(get_db),
+    _operator: str = Depends(get_current_operator),
+) -> list[MitigationLifecycleTransitionRecord]:
+    return list_operation_transitions(session, action_id)
