@@ -403,8 +403,17 @@ def test_threat_monitoring_preserves_ed25519_verification_and_reports_unavailabl
     assert tampered.json()["signature_verified"] is False
     assert tampered.json()["trusted"] is False
 
+    # Aggregate verification counts must agree with live detail verification.
+    tampered_list = _dashboard_get(client, "/threat-reports")
+    assert tampered_list.status_code == 200
+    assert tampered_list.json()["page"]["total"] == 1
+    assert tampered_list.json()["items"][0]["signature_verified"] is False
+    assert tampered_list.json()["items"][0]["trusted"] is False
+    assert tampered_list.json()["trusted_count"] == 0
+
     overview = _dashboard_get(client, "/overview")
     assert overview.json()["summary"]["threat_reports_total"] == 1
+    assert overview.json()["summary"]["threat_reports_verified"] == 0
     assert overview.json()["summary"]["detections_total"] == 1
 
 

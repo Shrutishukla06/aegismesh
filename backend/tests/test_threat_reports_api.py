@@ -338,6 +338,41 @@ def test_tampered_payload_and_hash_mismatch_are_rejected(
     assert _counts(client) == (0, 0)
 
 
+def test_signed_report_must_match_detection_evidence_and_timestamp(
+    client: TestClient, seeded
+) -> None:
+    private_key, headers, node_id, _public = _register(client, seeded, "node-a")
+    detection = _submit_detection(client, headers, _rule_detection())
+
+    altered_evidence = [dict(_flow())]
+    altered_evidence[0]["packet_count"] = 999
+    evidence_report, _ = _signed_dict(
+        private_key,
+        detection,
+        origin_node_id=node_id,
+        origin_node_name="node-a",
+        evidence=altered_evidence,
+    )
+    response = _post_report(client, headers, evidence_report)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "report_detection_mismatch"
+    assert response.json()["error"]["details"]["fields"] == ["evidence"]
+
+    timestamp_report, _ = _signed_dict(
+        private_key,
+        detection,
+        origin_node_id=node_id,
+        origin_node_name="node-a",
+        detected_at="2026-01-01T00:00:06Z",
+    )
+    response = _post_report(client, headers, timestamp_report)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "report_detection_mismatch"
+    assert response.json()["error"]["details"]["fields"] == ["detected_at"]
+
+    assert _counts(client) == (0, 0)
+
+
 def test_cross_node_report_detection_reference_and_origin_mismatch_rejected(
     client: TestClient, seeded
 ) -> None:

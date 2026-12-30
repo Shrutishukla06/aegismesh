@@ -858,6 +858,20 @@ def _report_signature_verified(row: ThreatReport, public_key: str | None) -> boo
         return False
 
 
+def _verified_report_count(session: Session) -> int:
+    """Count reports whose persisted payload still verifies live.
+
+    Persisted rows are verified at ingest, but signatures are rechecked here so
+    aggregate dashboard counts stay consistent with list/detail views if the
+    database is modified after ingestion.
+    """
+
+    rows = session.execute(
+        select(ThreatReport, Node.public_key).join(Node, Node.id == ThreatReport.node_id)
+    ).all()
+    return sum(1 for row, public_key in rows if _report_signature_verified(row, public_key))
+
+
 def _dashboard_threat_report_record(
     row: ThreatReport,
     origin_name: str,
@@ -957,7 +971,7 @@ def list_dashboard_threat_reports(
         select(ThreatReport.severity, func.count()).group_by(ThreatReport.severity)
     ).all():
         severity_counts[str(raw_severity)] = int(count)
-    trusted_count = _count(session, select(func.count()).select_from(ThreatReport))
+    trusted_count = _verified_report_count(session)
     return DashboardThreatReportList(
         generated_at=now,
         items=items,
@@ -1296,6 +1310,7 @@ def overview(session: Session, settings: Settings) -> DashboardOverviewResponse:
         approval_statuses[str(raw_status)] = int(count)
     detections_total = _count(session, select(func.count()).select_from(Detection))
     reports_total = _count(session, select(func.count()).select_from(ThreatReport))
+    reports_verified = _verified_report_count(session)
     kill_switches_enabled = sum(1 for node in nodes if node.kill_switch)
     summary = DashboardSummary(
         agents_total=len(nodes),
@@ -1305,7 +1320,7 @@ def overview(session: Session, settings: Settings) -> DashboardOverviewResponse:
         agents_revoked=agent_statuses.get(DashboardAgentStatus.REVOKED.value, 0),
         detections_total=detections_total,
         threat_reports_total=reports_total,
-        threat_reports_verified=reports_total,
+        threat_reports_verified=reports_verified,
         operations_total=sum(mitigation_states.values()),
         operations_awaiting_approval=mitigation_states.get(
             MitigationLifecycleState.AWAITING_APPROVAL.value, 0

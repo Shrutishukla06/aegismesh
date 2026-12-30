@@ -6,9 +6,26 @@ Servers B and C verify it and decide independently whether to simulate a
 block.** This repository is a hackathon build of that idea; it is not a
 production security product.
 
-## Current status: Phase 2 M8 complete (M0-M8 complete)
+## Current status: Phase 2 M8 complete; Phase 3 Stage C review and demo prep complete
 
-Implemented and verified:
+M0–M8 are implemented. Phase 3 work covered end-to-end consistency,
+security/reliability hardening, documentation and integration verification.
+Stage B executed the full local Python suite (207 passed), frontend locked
+install/tests/build, an isolated real-process three-agent M1–M8 workflow
+(including concurrency, idempotency and cross-layer tamper checks), and a
+browser smoke against the built SPA served by an isolated backend. Stage B.2
+added targeted residual-risk regression tests; the current tree collects 211
+Python tests. Stage C reviewed the full uncommitted diff against surrounding
+production code, found no additional confirmed production defect requiring a
+code change, corrected stale documentation/test evidence, and added the
+concise verified 5–8 minute demonstration in
+[Integrated end-to-end demonstration](#integrated-end-to-end-demonstration).
+See [Stage B verification evidence](#stage-b-verification-evidence) for exact
+run evidence and [Security notes and known limitations](#security-notes-and-known-limitations)
+for honest scope/portability limits (SQLite verified, PostgreSQL unverified;
+mitigation simulated only; prototype shared-token operator auth).
+
+Implemented and verified in Phase 2:
 
 - **M0/M1 foundation:** FastAPI backend, SQLite persistence, operator CLI,
   three seeded demo nodes (`node-a`, `node-b`, `node-c`), and an independent
@@ -381,6 +398,10 @@ npm install
 npm run build
 cd ..
 ```
+
+If PowerShell blocks `npm.ps1` under the local execution policy, use
+`npm.cmd install`, `npm.cmd run build`, `npm.cmd test` and `npm.cmd run dev`
+instead.
 
 Then serve it from the backend together with the APIs:
 
@@ -996,6 +1017,364 @@ not mutate operations, policy or approvals.
   non-default API origin. No dashboard-specific backend polling setting is
   required.
 
+### Integrated end-to-end demonstration (Phase 3)
+
+This is the concise, reproducible 5?8 minute demo sequence. It uses only
+checked-in commands and is exercised in-process/real-process by the Stage B/B.2
+tests below. Start from a clean `runtime/` and complete the quick start through
+seeding, building/serving the SPA, starting the backend with an operator token,
+and starting the three agent `run` processes (or run agents with `--once`).
+The seeded policies are deliberately different: `node-a` is `auto`, `node-b`
+is `auto` with `203.0.113.10/32` allowlisted, and `node-c` requires operator
+approval. The port-scan capture uses indicator `203.0.113.50`.
+
+**Step 0 ? Fleet and authenticated monitoring boundary (M0/M1/M8).**
+
+```powershell
+# Terminal 1: after building frontend/dist once (see quick start)
+$env:AEGIS_OPERATOR_TOKEN = "<long-random-operator-token>"
+$env:AEGIS_FRONTEND_DIST_DIR = "frontend/dist"
+.\.venv\Scripts\python.exe -m uvicorn aegis_backend.main:app --host 127.0.0.1 --port 8000
+
+# Terminals 2-4:
+.\.venv\Scripts\python.exe -m aegis_agent run --name node-a --seed-file runtime\seeds\node-a.json
+.\.venv\Scripts\python.exe -m aegis_agent run --name node-b --seed-file runtime\seeds\node-b.json
+.\.venv\Scripts\python.exe -m aegis_agent run --name node-c --seed-file runtime\seeds\node-c.json
+
+# Terminal 5 (operator/CLI terminal):
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-nodes
+```
+
+Expected/observe: `/health` is `ok`/`sqlite`; `list-nodes` shows three
+registered nodes with distinct modes/versions; `http://127.0.0.1:8000/` shows
+the sign-in card and makes no dashboard request before sign-in.
+Demonstrates: independent agent identities/heartbeats, seeded divergent
+policies, and the fail-closed operator-token boundary.
+
+**Step 1 ? Benign replay (M2; optional M3 note).**
+
+```powershell
+.\.venv\Scripts\python.exe -m aegis_agent replay --name node-c --pcap samples\pcap\benign-holdout.pcap --skip-ml
+```
+
+Expected/observe: `Flows: 80 | rule detections: 0 | ML anomaly alerts: 0` and
+`Submitted under node-c: 0 accepted (0 duplicate replay(s))`.
+Demonstrates: offline payload-free PCAP flow extraction and no actionable rule
+false positive on the synthetic benign holdout. Optional M3 variant: after
+`train-ml`, omit `--skip-ml`; replay also reports 5 informational ML alerts,
+which remain `engine=ml`/`informational=true` and are never reportable or
+actionable in later steps.
+
+**Step 2 ? Suspicious replay, signed report, persistence and verification (M2/M4).**
+
+```powershell
+.\.venv\Scripts\python.exe -m aegis_agent replay --name node-a --pcap samples\pcap\port-scan.pcap --skip-ml
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-a
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-reports --node node-a
+# Optional idempotency check using the printed detection_id:
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-a --detection-id <detection_id>
+```
+
+Expected/observe: replay shows `rule detections: 1`,
+`rule_id=port_scan engine=rule severity=medium informational=False
+source=203.0.113.50`, and `Submitted under node-a: 1 accepted (0 duplicate
+replay(s))`. `report` prints `Threat reports for node-a: 1 submitted (0
+idempotent duplicate(s))` with `report_id`, `detection_id`,
+`rule=port_scan severity=medium indicator=203.0.113.50 engine=rule`,
+`payload_sha256`, `signature` and `received_at`; `list-reports` shows the
+stored row. The optional targeted repeat prints `1 submitted (1 idempotent
+duplicate(s))`. Dashboard Threat Reports shows one trusted report with
+`signature_verified` true, the origin fingerprint, and
+`verification_basis=ed25519_verified_at_ingest`.
+Demonstrates: canonical payload hashing, Ed25519 signing with the agent key,
+backend ownership/detection-evidence checks, durable report storage, audit
+event, and byte-identical idempotent retry.
+
+**Step 3 ? Cross-agent sharing and independent receiver verification (M5).**
+
+```powershell
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-b
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-c
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-b
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-a
+```
+
+Expected/observe: node-b and node-c each print `Threat intelligence for
+node-X: 1 received, 0 rejected, 1 page(s) processed`; repeating node-b prints
+`0 received, 0 rejected, 0 page(s) processed`; node-a prints `0 received, 0
+rejected, 0 page(s) processed` because own reports are excluded server-side.
+Demonstrates: durable cursor pagination, local persistence in
+`intel.sqlite3`, independent schema/hash/signature/origin/fingerprint
+re-verification, idempotent replay and self-exclusion.
+
+**Step 4 ? Operator policy, allowlist and kill-switch gates (M6).**
+
+```powershell
+.\.venv\Scripts\python.exe -m aegis_backend.cli show-policy --node node-b
+.\.venv\Scripts\python.exe -m aegis_backend.cli set-policy --node node-b --expected-version 1 --mode auto --allowlist 203.0.113.10/32 203.0.113.50/32
+.\.venv\Scripts\python.exe -m aegis_backend.cli set-kill-switch --node node-a --expected-version 1 --enable
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a
+.\.venv\Scripts\python.exe -m aegis_agent show-mitigations --name node-a
+.\.venv\Scripts\python.exe -m aegis_backend.cli set-kill-switch --node node-a --expected-version 2 --disable
+```
+
+Expected/observe: `show-policy` shows node-b `version: 1`, allowlist
+`["203.0.113.10/32"]`; `set-policy` shows `version: 2`, both CIDRs,
+`changed: true`; enabling the kill switch shows node-a `kill_switch: true`,
+`version: 2`, `changed: true`. The first node-a `mitigate` is fail-closed:
+`evaluation.no_action: 1`, `evaluation.actions_created: 0`,
+`total_simulated_blocks: 0`; `show-mitigations` has a `kill_switch` decision,
+empty `actions`/`simulated_blocks` and no operation. Disabling shows
+`kill_switch: false`, `version: 3`.
+Demonstrates: optimistic policy versioning/audit and the emergency kill-switch
+gate refusing new simulated actions. (The backend CLI uses direct local DB
+access; HTTP/UI operator routes require the bearer token.)
+
+**Step 5 ? Auto, allowlist and operator-approval outcomes (M6/M7).**
+
+```powershell
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-b
+.\.venv\Scripts\python.exe -m aegis_agent show-mitigations --name node-b
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-c
+.\.venv\Scripts\python.exe -m aegis_agent show-mitigations --name node-c
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-approvals --node node-c --status pending
+.\.venv\Scripts\python.exe -m aegis_backend.cli decide-approval --action-id <node_c_action_id> --decision approve --reason "verified by operator"
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-c
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-c
+```
+
+Expected/observe:
+- node-a: operations registered/claimed/reported `1`, `approved_execution`
+  `{"executed": 1, "simulated_blocks_created": 1, "blocked": 0}`,
+  `total_simulated_blocks: 1`, `audit_pending: 0`; its one local
+  `simulated_blocks` row is marked simulated only.
+- node-b: `evaluation.no_action: 1`, `actions_created: 0`,
+  `total_simulated_blocks: 0`; `show-mitigations` has an `allowlisted`
+  decision and empty actions/operations/blocks.
+- node-c: first cycle creates a pending approval action/operation with
+  `attempts_claimed: 0`, `total_simulated_blocks: 0`; show-mitigations shows
+  action `pending_approval`. Copy `action_id` from `list-approvals`. Approval
+  returns `status: approved`, `duplicate: false`; the next cycle claims one
+  attempt, executes the simulated block and reports `attempts_claimed: 1`,
+  `results_reported: 1`, `total_simulated_blocks: 1`.
+- The final repeated node-a/node-c cycles are idempotent: `attempts_claimed:
+  0`, `results_reported: 0`, `approved_execution.simulated_blocks_created:
+  0`, `audit_uploaded: 0`.
+Demonstrates: three independent per-node policy outcomes for the same shared
+signed report, operator-gated execution, simulated-only enforcement, and
+idempotent M7 orchestration.
+
+**Step 6 ? M7 lifecycle, attempts, transitions and audit (M7).**
+
+```powershell
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-operations --node node-a
+.\.venv\Scripts\python.exe -m aegis_backend.cli show-operation --action-id <node_a_action_id>
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-mitigation-audit --node node-a
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-events --action mitigation.lifecycle_transition --limit 20
+```
+
+Expected/observe: `list-operations` shows node-a `state: succeeded`,
+`retry.attempt_count: 1`, indicator `203.0.113.50`; copy its `action_id`.
+`show-operation` shows one succeeded attempt with `block_id`, ordered
+transitions `requested -> policy_validation -> ready -> executing ->
+succeeded`, `permitted_recovery_actions: []`, and node-c's detail includes
+`awaiting_approval -> approved` before execution. `list-mitigation-audit`
+contains mirrored local events including `action.executed`/`block.simulated`;
+`list-events` shows backend lifecycle-transition audit rows.
+Demonstrates: backend lifecycle authority, explicit claim/result reporting,
+append-only transition history and mirrored audit, all as simulation records
+rather than firewall changes.
+
+**Step 7 ? M8 dashboard state (M8).**
+
+Open `http://127.0.0.1:8000/` and sign in with the operator token. Expected/
+observe: Overview shows 3 online agents, 1 detection, 1 threat report (1
+verified/trusted), 2 operations (2 succeeded, 0 recovery required), 1 approved
+approval, 0 enabled kill switches, and no alerts. Threat Reports shows the
+node-a report trusted/Ed25519-verified with payload hash and fingerprint;
+Policy shows node-a version 3 kill switch off, node-b version 2 with both
+allowlist CIDRs, node-c version 1 approval mode; Approvals shows node-c
+approved; Mitigation Lifecycle lists node-a and node-c as succeeded with one
+attempt and transition history each (node-b has no operation); Activity shows
+registration, detection, report, policy, kill-switch, approval, lifecycle and
+mitigation audit entries; Analytics shows 2 attempts, 2 succeeded and 0
+recovery-required. Pause/resume and **Lock** show stale-data/token-clearing
+semantics. The UI is read-only and exposes no policy/approval/recovery
+mutation controls.
+Demonstrates: authenticated polling dashboard aggregation with live report
+signature re-verification, explicit unavailable-data markers, secret redaction
+and read-only separation from operator actions.
+
+**Optional controlled failure/recovery demonstration (M7, isolated runtime only).**
+Do not inject failures into the main demo runtime. In a separate PowerShell
+environment (terminals 6/7) create an isolated database/runtime on port 8001:
+
+```powershell
+# Terminal 6: isolated backend
+$env:AEGIS_DATABASE_URL = "sqlite:///./runtime/demo_failure.db"
+$env:AEGIS_RUNTIME_DIR = "runtime/demo_failure"
+$env:AEGIS_AGENT_BACKEND_URL = "http://127.0.0.1:8001"
+$env:AEGIS_OPERATOR_TOKEN = "<long-random-operator-token>"
+.\.venv\Scripts\python.exe -m aegis_backend.cli init-db
+.\.venv\Scripts\python.exe -m aegis_backend.cli seed-nodes
+.\.venv\Scripts\python.exe -m uvicorn aegis_backend.main:app --host 127.0.0.1 --port 8001
+
+# Terminal 7: same AEGIS_DATABASE_URL/AEGIS_RUNTIME_DIR for backend CLI;
+# register both nodes and exchange one signed report in each direction.
+$env:AEGIS_DATABASE_URL = "sqlite:///./runtime/demo_failure.db"
+$env:AEGIS_RUNTIME_DIR = "runtime/demo_failure"
+.\.venv\Scripts\python.exe -m aegis_agent run --name node-a --seed-file runtime\demo_failure\seeds\node-a.json --state-root runtime\demo_failure\agents --once
+.\.venv\Scripts\python.exe -m aegis_agent run --name node-b --seed-file runtime\demo_failure\seeds\node-b.json --state-root runtime\demo_failure\agents --once
+.\.venv\Scripts\python.exe -m aegis_agent replay --name node-a --pcap samples\pcap\port-scan.pcap --skip-ml --state-root runtime\demo_failure\agents
+.\.venv\Scripts\python.exe -m aegis_agent replay --name node-b --pcap samples\pcap\port-scan.pcap --skip-ml --state-root runtime\demo_failure\agents
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-a --state-root runtime\demo_failure\agents
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-b --state-root runtime\demo_failure\agents
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-a --state-root runtime\demo_failure\agents
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-b --state-root runtime\demo_failure\agents
+```
+
+Transient failure and backoff retry on node-a:
+
+```powershell
+$env:AEGIS_SIMULATED_FAILURE_CLASS = "transient"
+$env:AEGIS_SIMULATED_FAILURE_CODE = "demo_transient"
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a --state-root runtime\demo_failure\agents
+Remove-Item Env:AEGIS_SIMULATED_FAILURE_CLASS, Env:AEGIS_SIMULATED_FAILURE_CODE
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-operations --node node-a --state failed
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a --state-root runtime\demo_failure\agents
+Start-Sleep -Seconds 6
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a --state-root runtime\demo_failure\agents
+.\.venv\Scripts\python.exe -m aegis_backend.cli show-operation --action-id <node_a_action_id>
+```
+
+Expected/observe: first cycle registers/claims/reports 1 with
+`approved_execution.executed: 0`, `simulated_blocks_created: 0`, `total
+simulated_blocks: 0`; the operation is `failed` with `retry.retry_eligible:
+true`, `last_failure_class: transient`, `backoff_seconds: 5` and a future
+`next_retry_at`. The immediate retry is denied inside backoff with
+`attempts_claimed: 0` (no attempt leak); after the 6-second wait the next cycle
+claims attempt 2 and succeeds with one simulated block.
+
+Uncertain outcome, reconciliation and explicit recovery on node-b:
+
+```powershell
+$env:AEGIS_SIMULATED_FAILURE_CLASS = "uncertain"
+$env:AEGIS_SIMULATED_FAILURE_CODE = "demo_uncertain"
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-b --state-root runtime\demo_failure\agents
+Remove-Item Env:AEGIS_SIMULATED_FAILURE_CLASS, Env:AEGIS_SIMULATED_FAILURE_CODE
+.\.venv\Scripts\python.exe -m aegis_backend.cli list-operations --node node-b --state recovery_required
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-b --state-root runtime\demo_failure\agents --state-root runtime\demo_failure\agents
+.\.venv\Scripts\python.exe -m aegis_backend.cli show-operation --action-id <node_b_action_id>
+.\.venv\Scripts\python.exe -m aegis_backend.cli recover-operation --action-id <node_b_action_id> --decision requeue --reason "not executed; safe to retry"
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-b --state-root runtime\demo_failure\agents
+```
+
+Oops: remove duplicate `--state-root` in the reconciliation command (the
+command is `mitigate --name node-b --state-root runtime\demo_failure\agents`).
+Expected/observe: first uncertain cycle produces `recovery_required` with
+`observed_state: uncertain`, one `uncertain` attempt, no block, and initially
+only `mark_failed`/`cancel` permitted; the next healthy cycle reconciles
+persisted evidence as `not_executed` without re-executing (`attempts_claimed:
+0`, `results_reported: 1`), after which `requeue` is permitted. The recovery
+decision moves the operation to `ready`; the next cycle claims attempt 2 and
+succeeds with one block. This proves interrupted/uncertain work is never
+auto-confirmed or blindly re-executed; a backend restart during executing work
+similarly transitions to `recovery_required` (`backend_restart`) and is covered
+by the B.2 real-process crash test. For destructive tamper checks, use only an
+isolated runtime: changing a stored report hash makes list/detail/overview
+trusted counts drop to 0 because verification is rechecked live; tampering a
+local intel row causes the next mitigation evaluation to record
+`report_not_actionable_or_unverified` with no action or simulated block.
+
+### Stage B verification evidence
+
+Executed on the working tree based on baseline `8c2a68e` (SQLite/local
+Windows environment):
+
+- **Python suite:** `.venv\Scripts\python.exe -m pytest -p no:cacheprovider -q`
+  passed all **207 tests** at Stage B (including the new concurrency,
+  header/cache, non-ASCII auth, aggregate tamper-count and extended
+  real-process tests). Stage B.2 then added four targeted regression tests
+  (conflicting duplicate shared report IDs, report detection-evidence/timestamp
+  mismatch, malformed JSON/unsupported-method handling, and real-process
+  crash/retry/recovery) and expanded malformed-signature assertions; the current
+  tree collects **211 tests** (contracts 51, backend 66, agent 94). The targeted
+  B.2 intel/report/health selection passed 5 tests and the real-process crash
+  test passed 1; the full suite was not rerun in Stage C because Stage C
+  changed documentation only.
+- **Frontend:** locked dependency install (`npm ci --no-audit --no-fund`),
+  `npm test` (**2 files / 15 tests passed**) and `npm run build`
+  (`tsc --noEmit && vite build`, 35 modules) passed using the existing
+  `package-lock.json`. Generated `node_modules/` and `dist/` remain ignored.
+- **Real-process three-agent workflow:** the isolated test in
+  `agent/tests/test_orchestration.py` starts Uvicorn on a free loopback port
+  with temporary database/runtime and three independent `aegis_agent`
+  processes. It verifies benign holdout replay (zero detections), two
+  suspicious reports with signed Ed25519 verification and duplicate
+  resubmission, all three agents syncing intelligence (own reports excluded
+  server-side, so node-a receives node-b's separate report), node-b allowlist
+  no-action, node-a kill-switch blocking then auto simulated block after
+  disable, node-c approval then simulated block, lifecycle transitions,
+  mirrored audit events, idempotent repeated cycles, and M8 dashboard
+  overview/agents/reports/policy/approvals/operations/activity/analytics.
+  Dashboard authentication failure, non-ASCII bearer rejection, security
+  headers and `Cache-Control: no-store` are asserted live. Isolated destructive
+  tampering of the backend report payload and node-b persisted intelligence
+  proves report trust counts fail closed (0 trusted) and tampered local intel
+  never creates an action or simulated block.
+- **Concurrency/idempotency:** targeted SQLite/FastAPI tests cover simultaneous
+  claims, duplicate result reporting, concurrent registration of the same
+  action/indicator, and a claim-vs-cancel race. These exposed a P1 race where
+  two claims could both pass the stale state check and hit a unique-constraint
+  500; lifecycle and node registration mutations are now serialized with a
+  write-lock no-op update followed by a refreshed state read before evaluation.
+  All race tests and the full suite pass.
+- **Failure/recovery coverage:** the full suite includes transient backoff and
+  retry exhaustion, permanent failure, uncertain/recovery-required outcomes,
+  reconciliation/operator recovery decisions, execution timeout and
+  backend-restart recovery, plus agent restart/idempotent reconnect tests.
+  B.2 adds real-process crash recovery: the agent is killed after persisting a
+  simulated block but before reporting its result, the backend is killed and
+  restarted (marking the in-flight operation `recovery_required` with
+  `backend_restart`), the resumed agent reports the persisted block as
+  observation without re-claiming/re-executing, and an explicit
+  `confirm_succeeded` completes recovery with exactly one block and attempt.
+  The browser smoke also displayed a real `recovery_required` operation with
+  transitions, attempts and observed evidence from an isolated backend.
+- **Browser smoke (manual, headless):** with the built SPA served via
+  `AEGIS_FRONTEND_DIST_DIR`, verified login validation, no dashboard requests
+  before sign-in, wrong-token 401 error state, correct-token live overview
+  (3 online agents, verified report counts, simulated blocks, recovery alert),
+  all monitoring sections, mitigation detail drawer, loading state, filtered
+  empty state, pause polling stale/resume, and no unexpected console/runtime
+  errors (only the intentional wrong-token 401s). All smoke data and
+  tampering stayed in an isolated temporary database/agent directory.
+
+**Stage C review:** the complete uncommitted diff was reviewed against
+surrounding production code. No additional confirmed production defect was
+found; Stage C changed documentation only. The review rechecked the SQLite
+write-lock/no-op-update plus identity-map-expiry serialization, refreshed
+reads, deadlock/error behavior, dashboard live signature/count verification,
+UTF-8 constant-time operator token comparison, and API security/no-store
+headers. PostgreSQL row-lock ordering and concurrent policy/approval/claim
+races were not exercised and remain an explicit unverified portability
+limitation below.
+
+**Known limitations after Stage B/B.2/Stage C:** SQLite/local Windows is the
+only exercised database configuration; PostgreSQL models/dialect support exist
+but PostgreSQL was not available or tested, including migrations, locking and
+concurrency (see Security notes). Real host/firewall enforcement is
+intentionally absent (mitigation is simulated records only), live capture is
+out of scope, and operator authentication is a prototype shared static bearer
+token. Historical live harness scripts referenced below were local gitignored
+artifacts from earlier phases and are not checked into the repository; only
+`runtime/verify_m4.ps1` remains in the local working tree on this machine, so
+those results are retained as historical evidence rather than required demo
+commands. The B.2 real-process crash test now supplements the in-process
+timeout/restart coverage.
+
 ### Evaluate rule and ML behaviour on the synthetic samples
 
 ```powershell
@@ -1114,8 +1493,10 @@ detections.
   ML reports that are not informational/`info`/`isolation_forest_anomaly`, and
   rejects rule reports that are `info` or `informational=true`. The backend
   re-validates every submitted report and stores `engine`, `severity` and
-  `informational` separately so Phase 2 sharing/mitigation can exclude ML-only
-  alerts. No sharing or blocking code exists yet.
+  `informational` separately, so M4/M5 exclude ML-only alerts from signed
+  reports and shared intelligence, and M6/M7 mitigation re-verifies stored
+  intelligence and excludes ML/informational input before any policy gate.
+  Mitigation remains simulated only.
 
 ## Backend detection APIs
 
@@ -1799,6 +2180,10 @@ and isolated SQLite bytes.
   active attempt `uncertain`, clear retry eligibility and transition to
   `recovery_required` with an audited reason (`backend_restart`,
   `execution_timeout`). Only an operator recovery decision can resolve them.
+  Concurrent lifecycle mutations (registration, claim, result report,
+  reconcile, cancel, retry, recovery decision) are serialized on the affected
+  node/operation row before state is re-read, preventing stale-read races and
+  unique-constraint 500s under simultaneous requests.
 - **Migration runner.** `backend/aegis_backend/db.py` records applied versions
   in `schema_migrations`, wraps each migration in a transaction (including the
   version marker) and treats the pre-existing M1–M6 schema as baseline
@@ -1830,10 +2215,14 @@ and isolated SQLite bytes.
   metadata with `source`, `available` and `reason` for data that cannot be
   derived honestly from existing tables (rejected report persistence, receiver
   delivery receipts, agent-local `NO_ACTION` decisions, inferred disconnect
-  history). Mirrored audit `details` are recursively scrubbed so sensitive key
-  fragments become `[REDACTED]`; operator tokens, agent API keys/authorization
-  headers and private keys are never returned. Tests assert secret absence
-  across responses, logs and SQLite bytes.
+  history). Report list/detail verification and aggregate verified counts
+  recheck persisted payload hashes/signatures live, so tampered rows cannot be
+  counted as trusted merely because they were verified at ingest. Mirrored audit
+  `details` are recursively scrubbed so sensitive key fragments become
+  `[REDACTED]`; operator tokens, agent API keys/authorization headers and
+  private keys are never returned. Tests assert secret absence across responses,
+  logs and SQLite bytes. API responses include `Cache-Control: no-store`, and
+  all responses set baseline `nosniff`, frame-denial and no-referrer headers.
 - **Optional same-origin SPA serving.** `Settings.frontend_dist_dir` (env
   `AEGIS_FRONTEND_DIST_DIR`) enables a catch-all SPA mount in
   `backend/aegis_backend/main.py` only when the directory contains

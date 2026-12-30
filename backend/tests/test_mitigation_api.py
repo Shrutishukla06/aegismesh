@@ -117,6 +117,15 @@ def test_operator_routes_fail_closed_without_configured_token_and_reject_bad_tok
     assert as_agent.status_code == 401
     assert as_agent.json()["error"]["code"] == "invalid_operator_token"
 
+    # Non-ASCII bearer input must fail closed cleanly, never as a 500.
+    non_ascii = client.get(
+        "/api/v1/operator/nodes/node-a/policy",
+        headers={"Authorization": "Bearer t\u00f6ken".encode("latin-1")},
+    )
+    assert non_ascii.status_code == 401
+    assert non_ascii.json()["error"]["code"] == "invalid_operator_token"
+    assert "t\u00f6ken" not in non_ascii.text
+
     ok = client.get(
         "/api/v1/operator/nodes/node-a/policy", headers=_operator_headers()
     )
