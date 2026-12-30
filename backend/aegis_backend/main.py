@@ -5,13 +5,17 @@ from __future__ import annotations
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.engine import make_url
 
 from aegis_backend import __version__
 from aegis_backend.api import (
     routes_agent,
+    routes_dashboard,
     routes_detections,
     routes_health,
     routes_mitigation,
@@ -95,7 +99,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_threat_reports.router)
     app.include_router(routes_mitigation.agent_router)
     app.include_router(routes_operator.router)
+    app.include_router(routes_dashboard.router)
+
+    _mount_optional_frontend(app, resolved_settings.frontend_dist_dir)
     return app
+
+
+def _mount_optional_frontend(app: FastAPI, configured_dir: Path | None) -> None:
+    """Serve a built dashboard bundle without shadowing any API route.
+
+    Disabled by default. When ``AEGIS_FRONTEND_DIST_DIR`` points at a built
+    ``frontend/dist`` directory, hashed assets are served from ``/assets`` and
+    non-API paths fall back to ``index.html`` for client-side navigation. API
+    prefixes keep their normal FastAPI routing and 404 behavior.
+    """
+
+    if configured_dir is None:
+        return
+    dist_dir = configured_dir.expanduser().resolve()
+    index_file = dist_dir / "index.html"
+    if not index_file.is_file():
+        logger.warning(
+            "AEGIS_FRONTEND_DIST_DIR=%s has no index.html; dashboard SPA serving disabled",
+            configured_dir,
+        )
+        return
+
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="frontend-assets",
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_frontend(full_path: str):
+        normalized = full_path.lstrip("/")
+        first_segment = normalized.split("/", 1)[0]
+        if first_segment in {"api", "health", "docs", "redoc", "openapi.json"}:
+            raise HTTPException(status_code=404, detail="Not Found")
+        if normalized:
+            candidate = (dist_dir / normalized).resolve()
+            try:
+                candidate.relative_to(dist_dir)
+            except ValueError:
+                raise HTTPException(status_code=404, detail="Not Found") from None
+            if candidate.is_file() and not candidate.name.startswith("."):
+                return FileResponse(candidate)
+        return FileResponse(index_file)
 
 
 app = create_app()

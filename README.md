@@ -6,7 +6,7 @@ Servers B and C verify it and decide independently whether to simulate a
 block.** This repository is a hackathon build of that idea; it is not a
 production security product.
 
-## Current status: Phase 2 M7 complete (M0-M7 complete)
+## Current status: Phase 2 M8 complete (M0-M8 complete)
 
 Implemented and verified:
 
@@ -69,9 +69,21 @@ Implemented and verified:
   interrupted work, and mirror lifecycle transitions to the audit outbox.
   Operator APIs and CLI add operation inspection, cancellation, retries,
   explicit recovery decisions, and lifecycle history.
-
-Not started yet (Phase 2): dashboard and frontend (M8+). No firewall is
-modified anywhere.
+- **M8 centralized security monitoring dashboard:** a dark, responsive,
+  read-only React/TypeScript monitoring SPA with nine modules (overview, agent
+  monitoring, threat reports, intelligence sharing, policy decisions,
+  approvals/kill switch, mitigation lifecycle, activity timeline and system
+  analytics). New authenticated read-only backend aggregation APIs under
+  `/api/v1/operator/dashboard/*` reuse existing M1–M7 tables, services and
+  Ed25519 verification results; they never evaluate policy or execute
+  mitigation. Missing data is explicitly marked unavailable with a reason
+  rather than shown as zero. The browser polls on a selectable interval,
+  displays connection health and last successful sync, marks failed/paused
+  refreshes as stale, and holds the operator token in memory only. The backend
+  can optionally serve the built SPA on non-API routes from
+  `AEGIS_FRONTEND_DIST_DIR` so UI and APIs share one origin. All mitigation
+  remains simulation-only; no firewall or OS configuration is modified
+  anywhere.
 
 ## How the pieces fit together
 
@@ -101,9 +113,10 @@ modified anywhere.
                          | /api/v1/agent/policy             |
                          | /api/v1/agent/mitigation/...     |
                          | /api/v1/operator/... (token)     |
+                         | /api/v1/operator/dashboard/*     |
                          | /api/v1/detections               |
                          | /api/v1/threat-reports           |
-                         | /health                          |
+                         | /health, optional SPA on /       |
                          +----------------+-----------------+
                                           | SQLAlchemy
                                           v
@@ -114,6 +127,11 @@ modified anywhere.
                          | mitigation audit mirror,         |
                          | operations/attempts/transitions  |
                          +----------------------------------+
+
+  Operator browser (M8 React SPA, dark theme, read-only)
+        |  GET /api/v1/operator/dashboard/* + operator bearer token
+        |  (polling, no mutation controls; token held in memory only)
+        +-------------------------> FastAPI backend
 ```
 
 Agents only make outbound HTTP requests. They do not open listening ports,
@@ -189,18 +207,35 @@ AegisMesh-Prototype/
 |   |   |   |-- routes_threat_reports.py # submission, shared sync + report reads
 |   |   |   |-- routes_mitigation.py # agent approvals/audit + operation register/claim/result/reconcile
 |   |   |   |-- routes_operator.py # operator policy, kill switch, approvals, audit, operations/recovery
+|   |   |   |-- routes_dashboard.py # M8 authenticated read-only dashboard aggregation APIs
 |   |   |   `-- routes_health.py
 |   |   |-- services/
 |   |   |   |-- audit.py        # append-only event rows
+|   |   |   |-- dashboard.py    # M8 read-only aggregation, analytics, timeline, redaction
 |   |   |   |-- detections.py   # idempotent ingest, conflict checks, reads
 |   |   |   |-- mitigation.py   # approvals, idempotent audit mirror, reads
 |   |   |   |-- orchestration.py # M7 lifecycle/attempt/retry/recovery authority
 |   |   |   |-- threat_reports.py # verify, persist, reads + shared-report cursor
 |   |   |   `-- nodes.py        # policies, kill switch, registration, heartbeat, seeding
 |   |   |-- cli.py              # init-db, seed/list/read + policy, approvals, audit, operations/recovery
+|   |   |-- config.py           # Settings incl. operator token, retry/recovery, optional frontend dist dir
+|   |   |-- main.py             # app wiring, optional built-SPA serving on non-API routes
 |   |   |-- models.py           # Node, Event, Detection, ThreatReport, MitigationApproval, MitigationAuditEvent, MitigationOperation/Attempt/Transition
 |   |   `-- ...
 |   `-- tests/
+|-- frontend/
+|   |-- package.json            # React 19 + TypeScript + Vite + Vitest scripts
+|   |-- tsconfig.json / vite.config.ts / vitest.config.ts
+|   |-- index.html
+|   `-- src/
+|       |-- App.tsx             # in-memory operator login, hash routing, sidebar, sync controls
+|       |-- api.ts              # authenticated GET client, error mapping, sync recording
+|       |-- polling.ts / pollingControl.ts / usePolling.ts / syncStore.ts
+|       |-- types.ts / format.ts / pageTypes.ts / styles.css
+|       |-- components/         # UI primitives, inline SVG charts, report table, timeline
+|       |-- pages/              # Overview, Agents, Threats, IntelligenceSharing, Policy,
+|       |                       # Approvals, Mitigation, Activity, Analytics
+|       `-- api.test.ts / polling.test.ts
 |-- packages/
 |   `-- aegis_contracts/
 |       |-- aegis_contracts/
@@ -209,13 +244,14 @@ AegisMesh-Prototype/
 |       |   |-- threat_reports.py # shared hash/sign/verify for report payloads
 |       |   |-- mitigation.py   # policy/kill-switch/approval/audit and simulated-action contracts
 |       |   |-- mitigation_lifecycle.py # M7 lifecycle graph, operation/attempt/retry/recovery contracts
+|       |   |-- dashboard.py    # M8 strict read-only dashboard response contracts
 |       |   `-- models.py       # FlowRecord, DetectionReport, ThreatReport, PolicySnapshot contracts
 |       `-- tests/
 |-- samples/pcap/               # deterministic SYNTHETIC demo captures
 |-- scripts/
 |   |-- generate_demo_pcaps.py  # reproducible fixture generator (fixed seed)
 |   `-- evaluate_detection.py   # rule + ML evaluation on the synthetic samples
-`-- runtime/                    # gitignored: DB, seeds, identities, models, logs
+`-- runtime/                    # gitignored: DB, seeds, identities, models, logs, live checks
 ```
 
 ## Quick start (PowerShell, repository root)
@@ -331,6 +367,55 @@ Inspect the fleet from another terminal:
 
 `show` prints only public identity fields, cached policy and heartbeat state; it
 never prints the API key or private key.
+
+### Open the M8 monitoring dashboard
+
+The dashboard is a separate, read-only React/TypeScript SPA and reads only the
+authenticated operator APIs, so the backend must be started with an operator
+token configured (`AEGIS_OPERATOR_TOKEN`; see `.env.example`; when unset the
+dashboard APIs fail closed with HTTP 503). Build the SPA once:
+
+```powershell
+cd frontend
+npm install
+npm run build
+cd ..
+```
+
+Then serve it from the backend together with the APIs:
+
+```powershell
+$env:AEGIS_OPERATOR_TOKEN = "<your-long-random-operator-token>"
+$env:AEGIS_FRONTEND_DIST_DIR = "frontend/dist"
+.\.venv\Scripts\python.exe -m uvicorn aegis_backend.main:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000/` and paste the same token into the sign-in card.
+The token is held in browser memory only (never in local/session storage,
+cookies or URLs) and is cleared on reload or **Lock**. No dashboard data is
+requested until a token is entered. The top bar shows connection health, last
+successful sync, a selectable auto-refresh interval (5/10/30/60 seconds,
+default 10), a pause/resume control and a lock button. Each dashboard read
+issues only `GET` requests; policy changes, approvals, kill switches and
+recovery decisions remain on the operator APIs/CLI and are never exposed as UI
+mutation controls.
+
+Alternatively, run the Vite dev server in another terminal while the backend is
+running without `AEGIS_FRONTEND_DIST_DIR`:
+
+```powershell
+cd frontend
+npm run dev
+```
+
+Open `http://127.0.0.1:5173/`; Vite proxies `/api` to
+`http://127.0.0.1:8000`. For a non-default API origin, set
+`VITE_API_BASE_URL` before building/starting Vite. Without
+`AEGIS_FRONTEND_DIST_DIR` the backend serves only APIs, `/health`, `/docs` and
+`/openapi.json`; setting it to a directory containing `index.html` enables
+same-origin SPA serving, with assets under `/assets` and non-API paths falling
+back to `index.html`. API, `/health`, `/docs`, `/redoc` and `/openapi.json`
+paths are never rewritten to the SPA.
 
 ### Replay captures and inspect detections
 
@@ -778,6 +863,139 @@ altering existing M6 data. A failing migration rolls back completely and leaves
 its version unrecorded so restart can retry safely. M6 approval routes,
 statuses and evaluation precedence remain intact.
 
+### Centralized security monitoring dashboard (M8)
+
+M8 adds a centralized, dark-theme, responsive **read-only** monitoring UI and
+the authenticated read-only backend APIs it consumes. The dashboard never
+evaluates policy, executes mitigation, approves requests, changes kill switches
+or writes operator state; those remain on the M6/M7 operator APIs and CLI. All
+displayed values come from existing backend tables and services (nodes,
+events, detections, threat reports, approvals, mirrored mitigation audit rows
+and M7 operations/attempts/transitions). There is no production mock data.
+
+#### Dashboard modules
+
+- **Overview:** fleet and security posture summary cards, active alerts,
+  agent-status and policy-mode distributions, kill-switch and approval
+  summaries, recent activity and explicit data-availability notices.
+- **Agent Monitoring:** registered agents with names/IDs, online/offline/
+  pending/revoked status, health, communication status, last heartbeat and
+  heartbeat age, registration state, policy mode/version, allowlist, kill
+  switch and activity counts. Supports status filter, text search, sorting,
+  pagination and an agent detail view with policy snapshot, recent operations
+  and recent activity.
+- **Threat Report Monitoring:** report IDs, reporting/origin agent, indicator,
+  rule, severity, evidence count, payload SHA-256, key fingerprint, Ed25519
+  signature-verification status and verification basis, trusted flag and
+  timestamps. Supports node/severity/search filters, pagination, severity
+  distribution and report detail. Verification results are read from the
+  backend; the frontend performs no cryptographic or policy logic.
+- **Threat Intelligence Sharing:** trusted shared-report view with origin
+  agent, verification metadata, severity/agent breakdowns and explicit
+  unavailable markers for data the backend does not record (rejected-report
+  totals and pull-based receiver delivery receipts). Sharing uses the existing
+  authenticated cursor-paginated M5 model rather than inventing delivery data.
+- **Policy Decision Monitoring:** per-node policy mode/version/allowlist/kill
+  switch, actionable decision outcomes (`execute`, `approval_required`),
+  blocked-execution reasons, approval status counts and data-availability
+  notices. Agent-local `NO_ACTION` decisions are marked unavailable rather than
+  reported as zero.
+- **Approval & Kill-Switch Monitoring:** pending/approved/rejected approval
+  counts, approval records with node, indicator/action, status, reason and
+  decision timestamps; node/status/search filters and pagination. Current
+  kill-switch state is included in policy/overview monitoring. The UI is
+  display-only and cannot approve, reject or toggle anything.
+- **Mitigation Lifecycle Monitoring:** operation list and detail with lifecycle
+  state, decision outcome, threat indicator, attempts, per-attempt outcomes,
+  failure class/code, retry metadata/eligibility, observed recovery state,
+  permitted recovery actions and ordered transition history. Supports
+  node/state/search filters, pagination, state distribution and
+  recovery-required alerts. Stale `EXECUTING` operations are displayed using
+  the existing M7 stale-operation expiry semantics.
+- **System Activity / Audit Timeline:** newest-first cross-system event feed
+  partitioned into `agents`, `threats`, `intelligence`, `policy`, `approvals`,
+  `mitigation`, `recovery` and `system`; covers registrations, derived
+  offline markers, detections, signed reports, signature/intelligence events,
+  policy/kill-switch changes, approval changes, mitigation lifecycle
+  transitions, recovery decisions and operator actions. Supports category,
+  node, action, actor type, text search, time-range and pagination filters.
+- **System Analytics / Statistics:** threat-activity time-series buckets
+  (detections, signed reports, blocked actions), detection/report severity
+  distributions, agent availability, policy decision distribution, mitigation
+  success rate and terminal outcomes, attempt/retry statistics and recovery
+  indicators. `window_hours` is bounded to 1–8760 (default 168) and the
+  response states the window start and bucket size.
+
+#### M8 dashboard APIs
+
+All routes are `GET` only under `/api/v1/operator/dashboard`, require the same
+operator bearer token as M6/M7 (`503 operator_auth_not_configured` when unset,
+`401 invalid_operator_token` when missing/wrong), fail closed, and return
+strict `aegis_contracts.dashboard` models. List endpoints return pagination
+metadata (`limit`, `offset`, `total`, `has_more`).
+
+| Endpoint | Filters / parameters | Purpose |
+|---|---|---|
+| `/overview` | — | Summary cards, distributions, alerts, availability, recent activity |
+| `/agents` | `status`, `search`, `sort` (`name`/`status`/`last_heartbeat`/`registered`), `limit`, `offset` | Agent monitoring list |
+| `/agents/{name}` | — | Agent detail with policy, recent operations and activity |
+| `/threat-reports` | `node`, `severity`, `search`, `limit`, `offset` | Threat report monitoring list + counts/distribution |
+| `/threat-reports/{report_id}` | — | Threat report detail |
+| `/policy` | — | Policy monitoring, decision outcomes, blocked reasons, availability |
+| `/approvals` | `node`, `status`, `search`, `limit`, `offset` | Approval monitoring list + status counts |
+| `/operations` | `node`, `state`, `search`, `limit`, `offset` | Mitigation operation list + state counts |
+| `/operations/{action_id}` | — | Mitigation operation detail with attempts/retries/transitions |
+| `/activity` | `category`, `node`, `action`, `actor_type`, `search`, `occurred_from`, `occurred_to`, `limit`, `offset` | System activity/audit timeline |
+| `/analytics` | `window_hours` (1–8760, default 168) | Real-data time series, distributions and rates |
+
+Missing data is never replaced with a fabricated zero: unavailable data
+sources return `available=false` plus a human-readable `reason` (for example
+rejected threat reports are not persisted, pull-based sharing has no receiver
+delivery receipts, `NO_ACTION` decisions remain agent-local, and historical
+disconnect events are inferred from heartbeat freshness against
+`AEGIS_OFFLINE_AFTER_SECONDS`). Secret-like keys in mirrored audit `details`
+are recursively replaced with `[REDACTED]`; operator tokens, seed API keys,
+authorization headers and private keys are absent from dashboard responses,
+logs and database bytes. Dashboard read routes only reuse M7 stale-operation
+expiry so timed-out work displays as `recovery_required`; the read sweep does
+not mutate operations, policy or approvals.
+
+#### Frontend stack and real-time behaviour
+
+- **Stack:** React 19 + TypeScript + Vite, custom inline SVG charts (no chart
+  library dependency), Vitest tests, and one responsive dark-theme stylesheet.
+  The SPA has hash-based section routing, a collapsible sidebar for narrow
+  screens, summary cards, tables, search/filter/page controls, status
+  indicators, and agent/threat/mitigation detail panels.
+- **Chosen real-time model:** polling, not WebSockets/SSE. The backend is a
+  stateless REST API and existing agent heartbeats are already poll-based, so
+  browser polling avoids a new streaming channel while keeping data fresh.
+  The interval is selectable in the UI (5/10/30/60 seconds, default 10).
+- **Connection and stale-data semantics:** a global sync store records every
+  request attempt/success/failure and drives top-bar states (`Waiting for
+  first sync`, `Live — connected`, `Degraded — stale data`, `Backend
+  unreachable`) plus last successful sync time. A failed refresh keeps the last
+  successful payload visible only as explicitly stale and never advances the
+  last-success timestamp; if nothing ever loaded, no data is shown. In-flight
+  requests are aborted on section/parameter changes. Pausing polling or hiding
+  the browser tab pauses requests and marks prior data stale; the user can
+  still issue one manual refresh while paused. API 401/403/503 responses,
+  network errors and unexpected non-JSON responses are shown as error states,
+  never as live data.
+- **Token handling:** the operator token is held in React memory only for the
+  current tab and is cleared on reload/lock. It is not written to
+  `localStorage`, `sessionStorage`, cookies, URLs or logs. No dashboard request
+  is made before sign-in.
+- **Tests/commands:** from `frontend/`, run `npm test` (Vitest) and
+  `npm run build` (`tsc --noEmit && vite build`); `npm run dev` starts Vite on
+  `127.0.0.1:5173` with `/api` proxied to `127.0.0.1:8000`.
+- **Configuration:** `AEGIS_OPERATOR_TOKEN` (required for authenticated
+  dashboard APIs), optional `AEGIS_FRONTEND_DIST_DIR` (enables same-origin
+  built-SPA serving; missing/invalid directory logs a warning and leaves APIs
+  untouched), and optional frontend build-time `VITE_API_BASE_URL` for a
+  non-default API origin. No dashboard-specific backend polling setting is
+  required.
+
 ### Evaluate rule and ML behaviour on the synthetic samples
 
 ```powershell
@@ -1075,10 +1293,11 @@ protocol errors abort synchronization.
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Current result: **197 passed** (contracts 51, backend 54, agent 92; the
-pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84, the pre-M5
-baseline was 119, the pre-M6 baseline was 143 and the pre-M7 baseline was 169
-tests). Coverage includes:
+Backend/contract/agent result: **204 passed** (contracts 51, backend 61, agent
+92; the pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84, the
+pre-M5 baseline was 119, the pre-M6 baseline was 143, the pre-M7 baseline was
+169 and the pre-M8 baseline was 197 tests). Frontend result: **15 passed** in 2
+files via `cd frontend; npm test`. Coverage includes:
 
 - Detection contracts: ML/rule disposition validation, ML feature schema,
   forbidden confidence field.
@@ -1176,6 +1395,24 @@ tests). Coverage includes:
   codes, and an isolated real Uvicorn + three-agent-process integration test
   covering replay/report/sync/independent auto vs approval execution,
   lifecycle transition order and secret redaction.
+- M8 backend (7 tests in `backend/tests/test_dashboard_api.py`): dashboard
+  auth fail-closed (`503` unset / `401` missing or wrong / agent key rejected),
+  overview and real heartbeat-derived agent statuses, Ed25519 signed/tampered
+  threat-report verification data, policy decisions/approvals/kill switch and
+  mitigation lifecycle list/detail consistency with M7 authority, recovery and
+  analytics values including unavailable-data markers and empty-state
+  behaviour, activity categories/filters/time window/pagination and recursive
+  secret redaction, invalid query validation, and optional built-SPA serving
+  preserving API/auth boundaries, `/assets`, deep-link fallback, path traversal
+  protection and missing-directory safety.
+- M8 frontend (15 Vitest tests in `frontend/src/api.test.ts` and
+  `frontend/src/polling.test.ts`): dashboard URL/query building, operator
+  bearer header and `no-store` GETs, error-envelope and network/non-JSON
+  handling, aborted requests not counted as backend failures, sync-store
+  connection states (`idle`/`connected`/`degraded`/`disconnected`), polling
+  reducer idle/loading/live/failed/stale/paused transitions, last-success
+  freezing on failure, auto-refresh pause/resume notifications, and formatting
+  helpers.
 
 Live three-process M3 verification was also run with real Uvicorn and three
 agent processes: all four rules produced detections owned by the expected
@@ -1238,6 +1475,23 @@ transitions); backend restart preserving operations/attempts/transitions/local
 blocks and remaining idempotent; invalid retry/recovery/auth rejections; and
 operator-token/seed-key absence from backend logs, backend SQLite and all
 local mitigation stores.
+
+Live M8 verification (`runtime/m8_live/verify_m8.py` against a real Uvicorn
+backend built with the Vite SPA, an isolated `runtime/m8_live/run/`
+database/runtime and real `node-a`/`node-b`/`node-c` CLI processes) passed
+**258 checks** covering: built SPA served at `/` with hashed JS/CSS assets,
+non-API deep-link fallback, missing-asset/unknown-API 404s, and unauthenticated
+dashboard JSON `401` boundaries; registered/online agent monitoring, filters,
+sorting, pagination and detail; four real signed threat reports with Ed25519
+verification metadata, severity/node/search filters and explicit unavailable
+rejected-report data; auto and approval-gated simulated mitigation, node-c
+pending/approved approvals, kill-switch block/clear, transient failure/retry
+then success, and uncertain outcome → `recovery_required` → reconciliation →
+`failed` with real attempts/transitions; overview/policy/operations/analytics
+counts matching persisted state; activity categories/filters/time window/
+ordering and operator actor filtering; read-sweep non-mutation; and
+operator-token/seed-API-key absence from every dashboard response, backend logs
+and isolated SQLite bytes.
 
 ## Why it is built this way
 
@@ -1429,8 +1683,34 @@ local mitigation stores.
   records are authenticated by node bearer keys/shared operator token over
   loopback HTTP rather than individually signed, and no multi-worker or
   distributed locking is provided. Operator recovery decisions are explicit
-  and never auto-confirm interrupted work. M7 remains simulation-only and stops
-  before the dashboard/frontend.
+  and never auto-confirm interrupted work. M7 remains simulation-only; M8 sits
+  above it as a read-only monitoring layer and cannot drive lifecycle actions.
+- **M8 dashboard is read-only and poll-based.** The React SPA only issues
+  authenticated `GET` requests to the dashboard aggregation APIs; it has no
+  mutation controls and cannot evaluate policy or execute mitigation. There is
+  no WebSocket/SSE push or background dashboard job: freshness depends on the
+  browser’s polling interval, and requests pause when the tab is hidden or the
+  user pauses polling. Failed or paused refreshes keep prior data only as
+  explicitly stale and never advance the last-success time. The shared static
+  operator token is entered per tab, held only in memory and cleared on reload
+  or lock; there are still no per-operator accounts, roles, sessions, CSRF
+  concerns beyond bearer auth, token rotation or viewer audit trail. Static SPA
+  assets are unauthenticated when same-origin serving is enabled; all
+  dashboard data routes remain authenticated and fail closed. TLS is still
+  required outside loopback.
+- **M8 unavailable and derived data.** Dashboard responses explicitly mark data
+  the backend cannot supply (`available=false` with `reason`) rather than
+  showing it as zero: rejected threat reports are not persisted, pull-based
+  intelligence sharing has no receiver delivery receipts, `NO_ACTION` decisions
+  remain agent-local, and historical disconnect events are inferred from
+  heartbeat freshness rather than recorded as separate events. Analytics are
+  computed from current backend tables/events over a bounded UTC window and
+  bucket size; there is no long-term metrics store, export, threshold alerting
+  or retention policy. Dashboard list APIs are capped at 200 rows per page and
+  return aggregates/counts over the relevant backend data rather than loading
+  unbounded result sets. Audit `details` redaction covers sensitive key names
+  recursively; it is defence in depth, not permission to place secrets in
+  event details.
 
 ## M5 implementation notes
 
@@ -1532,3 +1812,53 @@ local mitigation stores.
   history and secret redaction; a separate live verification run under the
   gitignored `runtime/m7_live/` directory exercises retry, kill switch, crash
   recovery and restart flows against real processes.
+
+## M8 implementation notes
+
+- **Read-only aggregation boundary.** `backend/aegis_backend/api/routes_dashboard.py`
+  registers all `/api/v1/operator/dashboard/*` routes behind the existing
+  `get_current_operator` dependency (shared bearer token, fail-closed `503`
+  when unset, `401` when missing/wrong). `backend/aegis_backend/services/dashboard.py`
+  aggregates directly from existing M1–M7 SQLAlchemy models and services;
+  strict response contracts live in
+  `packages/aegis_contracts/aegis_contracts/dashboard.py`. No policy evaluation,
+  approval decision, mitigation execution or lifecycle mutation exists in the
+  dashboard routes or frontend. The only reused maintenance action is M7
+  stale-operation expiry (`expire_stale_executing_operations`) so timed-out
+  `EXECUTING` rows display accurately as `recovery_required`.
+- **Explicit availability and redaction.** Responses include availability
+  metadata with `source`, `available` and `reason` for data that cannot be
+  derived honestly from existing tables (rejected report persistence, receiver
+  delivery receipts, agent-local `NO_ACTION` decisions, inferred disconnect
+  history). Mirrored audit `details` are recursively scrubbed so sensitive key
+  fragments become `[REDACTED]`; operator tokens, agent API keys/authorization
+  headers and private keys are never returned. Tests assert secret absence
+  across responses, logs and SQLite bytes.
+- **Optional same-origin SPA serving.** `Settings.frontend_dist_dir` (env
+  `AEGIS_FRONTEND_DIST_DIR`) enables a catch-all SPA mount in
+  `backend/aegis_backend/main.py` only when the directory contains
+  `index.html`. `/assets` is served with `StaticFiles`; non-API deep links
+  return `index.html`; `api`, `health`, `docs`, `redoc` and `openapi.json`
+  prefixes are never rewritten and missing paths under them stay 404. Path
+  traversal is rejected, and a missing/invalid bundle directory logs a warning
+  and leaves API routing unaffected. The SPA bundle and `node_modules` are
+  generated artifacts and remain gitignored.
+- **Frontend architecture.** `frontend/` is React 19 + TypeScript + Vite with
+  no UI/chart framework dependency; charts are inline SVG. `App.tsx` provides
+  an in-memory operator token gate, hash-based section routing, responsive
+  sidebar and top-bar connection/interval/pause/lock controls. `api.ts` issues
+  only authenticated `GET` dashboard requests with `no-store`, maps error
+  envelopes/network/non-JSON failures to explicit `ApiError`s and records sync
+  outcomes. `polling.ts` is a pure reducer for idle/loading/live/stale/paused
+  semantics; `usePolling.ts` handles timers, abort, visibility and pause;
+  `pollingControl.ts` and `syncStore.ts` are small external stores used via
+  React hooks. Pages/components render all nine modules, tables, detail panels,
+  status indicators and charts. The operator token is never persisted.
+- **Verification harnesses.** Backend dashboard tests run in-process with
+  FastAPI TestClient and cover auth, aggregation, missing data, redaction and
+  optional SPA serving. Frontend Vitest tests cover API/error/sync and polling
+  state behavior. `runtime/m8_live/verify_m8.py` is an isolated real-process
+  runner under gitignored `runtime/m8_live/` that starts Uvicorn with a
+  temporary database/runtime and built SPA, runs real agent CLI flows and
+  checks 258 live assertions without touching the preserved default `runtime/`
+  state.

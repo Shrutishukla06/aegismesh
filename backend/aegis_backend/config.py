@@ -34,9 +34,14 @@ class Settings(BaseSettings):
     # Written into generated seed files so agents know where the backend lives.
     agent_backend_url: str = "http://127.0.0.1:8000"
 
-    # Optional shared operator bearer token for M6/M7 operator APIs.
+    # Optional shared operator bearer token for M6/M7/M8 operator APIs.
     # Never defaulted and never logged; when unset operator routes fail closed.
     operator_token: str | None = Field(default=None, repr=False)
+
+    # Optional path to a built M8 dashboard bundle (frontend/dist). When set and
+    # index.html exists, the backend serves the SPA on non-API routes so a single
+    # origin can host the read-only dashboard. API prefixes are never shadowed.
+    frontend_dist_dir: Path | None = None
 
     # M7 central orchestration retry/recovery configuration. All values are
     # bounded; retries only apply to transient failures with remaining budget.
@@ -48,6 +53,14 @@ class Settings(BaseSettings):
     @field_validator("operator_token", mode="before")
     @classmethod
     def _normalize_operator_token(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("frontend_dist_dir", mode="before")
+    @classmethod
+    def _normalize_frontend_dist_dir(cls, value: object) -> object:
         if isinstance(value, str):
             stripped = value.strip()
             return stripped or None
