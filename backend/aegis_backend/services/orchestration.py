@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, select, update
 from sqlalchemy.orm import Session
 
 from aegis_backend.config import Settings
@@ -71,6 +71,36 @@ def _iso(value: datetime | None) -> str | None:
 def _node_name(session: Session, node_id: UUID) -> str:
     node = session.get(Node, node_id)
     return node.name if node is not None else ""
+
+
+def _lock_node_mutation(session: Session, node_id: UUID) -> None:
+    """Serialize operation creation for one node before duplicate checks."""
+
+    session.execute(
+        update(Node)
+        .where(Node.id == node_id)
+        .values(policy_version=Node.policy_version)
+        .execution_options(synchronize_session=False)
+    )
+    session.expire_all()
+
+
+def _lock_operation_mutation(session: Session, action_id: UUID) -> None:
+    """Serialize lifecycle mutations on one operation before re-reading state.
+
+    A no-op UPDATE takes the database write lock (SQLite serializes writers)
+    and waits for any in-flight mutation transaction to finish. The identity
+    map is then expired so lifecycle gates, node policy and attempt records
+    are evaluated against committed state rather than a stale pre-lock read.
+    """
+
+    session.execute(
+        update(MitigationOperation)
+        .where(MitigationOperation.action_id == action_id)
+        .values(updated_at=MitigationOperation.updated_at)
+        .execution_options(synchronize_session=False)
+    )
+    session.expire_all()
 
 
 def _is_allowlisted(indicator: str, allowlist: list[str]) -> bool:
@@ -384,8 +414,9 @@ def create_operation(
 ) -> tuple[MitigationOperation, bool]:
     """Register one locally validated mitigation action idempotently."""
 
-    _require_registered(node, "registering mitigation operations")
     timestamp = _now(now)
+    _lock_node_mutation(session, node.id)
+    _require_registered(node, "registering mitigation operations")
     existing = session.get(MitigationOperation, payload.action_id)
     if existing is not None:
         if (
@@ -740,8 +771,9 @@ def claim_operation(
 ) -> OperationClaimResponse:
     """Claim one execution attempt after fresh-policy and approval checks."""
 
-    _require_registered(node, "claiming mitigation operations")
     timestamp = _now(now)
+    _lock_operation_mutation(session, action_id)
+    _require_registered(node, "claiming mitigation operations")
     expire_stale_executing_operations(session, settings, now=timestamp)
     op = session.get(MitigationOperation, action_id)
     if op is None or op.node_id != node.id:
@@ -1055,8 +1087,9 @@ def report_attempt_result(
     complete an attempt.  Replays with identical content are idempotent.
     """
 
-    _require_registered(node, "reporting mitigation results")
     timestamp = _now(now)
+    _lock_operation_mutation(session, action_id)
+    _require_registered(node, "reporting mitigation results")
     expire_stale_executing_operations(session, settings, now=timestamp)
     op = session.get(MitigationOperation, action_id)
     if op is None or op.node_id != node.id:
@@ -1280,8 +1313,9 @@ def reconcile_operation(
 ) -> OperationReconcileResponse:
     """Persist agent-observed state for an interrupted or recovery operation."""
 
-    _require_registered(node, "reconciling mitigation operations")
     timestamp = _now(now)
+    _lock_operation_mutation(session, action_id)
+    _require_registered(node, "reconciling mitigation operations")
     expire_stale_executing_operations(session, settings, now=timestamp)
     op = session.get(MitigationOperation, action_id)
     if op is None or op.node_id != node.id:
@@ -1547,6 +1581,7 @@ def cancel_operation(
     """Cancel an operation only while the lifecycle still allows it."""
 
     timestamp = _now(now)
+    _lock_operation_mutation(session, action_id)
     op = get_operation(session, action_id)
     if op.state == MitigationLifecycleState.CANCELLED.value:
         return OperationMutationResponse(
@@ -1607,6 +1642,7 @@ def retry_operation(
     """Explicitly requeue a failed operation within retry limits and backoff."""
 
     timestamp = _now(now)
+    _lock_operation_mutation(session, action_id)
     op = get_operation(session, action_id)
     if op.state == MitigationLifecycleState.READY.value:
         latest = _latest_transition(session, op.action_id)
@@ -1699,6 +1735,7 @@ def apply_recovery_decision(
     """Apply one explicit operator recovery decision for a recovery operation."""
 
     timestamp = _now(now)
+    _lock_operation_mutation(session, action_id)
     op = get_operation(session, action_id)
     if op.state != MitigationLifecycleState.RECOVERY_REQUIRED.value:
         raise APIError(

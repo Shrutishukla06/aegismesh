@@ -8,9 +8,11 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -1236,6 +1238,458 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+class _ResultReportGateProxy:
+    """Test-local HTTP proxy that can hold an agent's result report in flight."""
+
+    def __init__(self, target_url: str) -> None:
+        self.target_url = target_url.rstrip("/")
+        self.block_result_report = True
+        self.report_blocked = threading.Event()
+        self.release_report = threading.Event()
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = self.rfile.read(length) if length else b""
+                path = self.path.split("?", 1)[0]
+                if (
+                    self.command == "POST"
+                    and proxy.block_result_report
+                    and path.startswith("/api/v1/agent/mitigation/operations/")
+                    and path.endswith("/result")
+                ):
+                    proxy.report_blocked.set()
+                    proxy.release_report.wait(timeout=60)
+                    payload = b'{"error":{"code":"gate_closed","message":"blocked"}}'
+                    try:
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    except OSError:
+                        pass
+                    return
+
+                headers = {
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower()
+                    not in {
+                        "host",
+                        "content-length",
+                        "connection",
+                        "accept-encoding",
+                    }
+                }
+                headers["Accept-Encoding"] = "identity"
+                try:
+                    upstream = httpx.request(
+                        self.command,
+                        proxy.target_url + self.path,
+                        headers=headers,
+                        content=body,
+                        timeout=30.0,
+                    )
+                except httpx.HTTPError:
+                    payload = (
+                        b'{"error":{"code":"gate_upstream_error",'
+                        b'"message":"upstream unavailable"}}'
+                    )
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                payload = upstream.content
+                self.send_response(upstream.status_code)
+                for key, value in upstream.headers.items():
+                    if key.lower() in {
+                        "content-length",
+                        "connection",
+                        "transfer-encoding",
+                        "content-encoding",
+                        "date",
+                        "server",
+                    }:
+                        continue
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_DELETE = _handle
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.release_report.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def test_real_process_crash_recovery_does_not_duplicate_operation(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    runtime_dir = tmp_path / "crash_runtime"
+    database_path = tmp_path / "crash_backend.db"
+    agents_root = tmp_path / "crash_agents"
+    backend_port = _free_port()
+    backend_url = f"http://127.0.0.1:{backend_port}"
+    operator_token = "m7-crash-operator-token"
+    proxy = _ResultReportGateProxy(backend_url)
+    proxy.start()
+    agent_backend_url = f"http://127.0.0.1:{proxy.port}"
+    env = os.environ.copy()
+    env.update(
+        {
+            "AEGIS_DATABASE_URL": f"sqlite:///{database_path.as_posix()}",
+            "AEGIS_RUNTIME_DIR": str(runtime_dir),
+            "AEGIS_AGENT_BACKEND_URL": agent_backend_url,
+            "AEGIS_OPERATOR_TOKEN": operator_token,
+            "AEGIS_OFFLINE_AFTER_SECONDS": "600",
+            "AEGIS_LOG_LEVEL": "ERROR",
+        }
+    )
+    seeded = subprocess.run(
+        [sys.executable, "-m", "aegis_backend.cli", "seed-nodes"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert seeded.returncode == 0, f"{seeded.stdout}\n{seeded.stderr}"
+    seeds_dir = runtime_dir / "seeds"
+
+    backend_handles: list[object] = []
+    backend_proc: subprocess.Popen | None = None
+    crash_proc: subprocess.Popen | None = None
+
+    def launch_backend(log_name: str) -> subprocess.Popen:
+        log_handle = (tmp_path / log_name).open("w", encoding="utf-8")
+        backend_handles.append(log_handle)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "aegis_backend.main:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(backend_port),
+                "--log-level",
+                "warning",
+            ],
+            cwd=repo,
+            env=env,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                log_handle.flush()
+                raise AssertionError(
+                    f"backend exited early ({proc.returncode}): "
+                    f"{(tmp_path / log_name).read_text(encoding='utf-8', errors='replace')}"
+                )
+            try:
+                response = httpx.get(f"{backend_url}/health", timeout=1.0)
+                if response.status_code == 200:
+                    return proc
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.2)
+        proc.kill()
+        raise AssertionError("backend did not become healthy in time")
+
+    def run_agent(args: list[str]) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            [sys.executable, "-m", "aegis_agent", *args],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        assert result.returncode == 0, f"{args}: {result.stdout}\n{result.stderr}"
+        return result
+
+    def local_snapshot() -> tuple[list[tuple], list[tuple]]:
+        connection = sqlite3.connect(agents_root / "node-a" / "mitigation.sqlite3")
+        try:
+            blocks = connection.execute(
+                "SELECT block_id, action_id FROM simulated_blocks"
+            ).fetchall()
+            attempts = connection.execute(
+                "SELECT attempt_id, status, report_synced, block_id "
+                "FROM local_attempts"
+            ).fetchall()
+        finally:
+            connection.close()
+        return blocks, attempts
+
+    headers = {"Authorization": f"Bearer {operator_token}"}
+
+    def operation_detail(action_id: str) -> dict:
+        response = httpx.get(
+            f"{backend_url}/api/v1/operator/mitigation/operations/{action_id}",
+            headers=headers,
+            timeout=5.0,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    try:
+        backend_proc = launch_backend("crash_backend_1.log")
+        for name in ("node-a", "node-b"):
+            run_agent(
+                [
+                    "run",
+                    "--name",
+                    name,
+                    "--seed-file",
+                    str(seeds_dir / f"{name}.json"),
+                    "--state-root",
+                    str(agents_root),
+                    "--once",
+                    "--log-level",
+                    "ERROR",
+                ]
+            )
+        suspicious = run_agent(
+            [
+                "replay",
+                "--name",
+                "node-b",
+                "--pcap",
+                str(repo / "samples" / "pcap" / "port-scan.pcap"),
+                "--skip-ml",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        )
+        assert "rule detections: 1" in suspicious.stdout
+        reported = run_agent(
+            [
+                "report",
+                "--name",
+                "node-b",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        )
+        assert "1 submitted (0 idempotent duplicate(s))" in reported.stdout
+        synced = run_agent(
+            [
+                "sync-intel",
+                "--name",
+                "node-a",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        )
+        assert "1 received, 0 rejected" in synced.stdout
+
+        crash_proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "aegis_agent",
+                "mitigate",
+                "--name",
+                "node-a",
+                "--state-root",
+                str(agents_root),
+                "--timeout",
+                "30",
+                "--log-level",
+                "ERROR",
+            ],
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        local_db = agents_root / "node-a" / "mitigation.sqlite3"
+        deadline = time.monotonic() + 30
+        block_persisted = False
+        while time.monotonic() < deadline:
+            if crash_proc.poll() is not None:
+                stdout, stderr = crash_proc.communicate()
+                raise AssertionError(
+                    f"agent exited before crash point: {stdout}\n{stderr}"
+                )
+            if local_db.exists():
+                try:
+                    connection = sqlite3.connect(local_db, timeout=1.0)
+                    try:
+                        count = connection.execute(
+                            "SELECT COUNT(*) FROM simulated_blocks"
+                        ).fetchone()[0]
+                    finally:
+                        connection.close()
+                    if count == 1:
+                        block_persisted = True
+                        break
+                except sqlite3.Error:
+                    pass
+            time.sleep(0.05)
+        assert block_persisted
+        assert proxy.report_blocked.wait(timeout=10)
+        crash_proc.kill()
+        crash_proc.communicate(timeout=10)
+        assert crash_proc.returncode != 0
+        crash_proc = None
+        proxy.block_result_report = False
+        proxy.release_report.set()
+
+        blocks, attempts = local_snapshot()
+        assert len(blocks) == 1
+        assert len(attempts) == 1
+        assert attempts[0][1] == "succeeded"
+        assert attempts[0][2] == 0
+        assert attempts[0][3] == blocks[0][0]
+
+        listing = httpx.get(
+            f"{backend_url}/api/v1/operator/mitigation/operations",
+            headers=headers,
+            params={"node": "node-a"},
+            timeout=5.0,
+        )
+        assert listing.status_code == 200, listing.text
+        operations = listing.json()
+        assert len(operations) == 1
+        assert operations[0]["state"] == "executing"
+        action_id = operations[0]["action_id"]
+
+        # Abruptly kill and restart the real backend process on the same DB.
+        backend_proc.kill()
+        backend_proc.wait(timeout=10)
+        assert backend_proc.returncode != 0
+        backend_proc = launch_backend("crash_backend_2.log")
+
+        restarted = operation_detail(action_id)
+        assert restarted["state"] == "recovery_required"
+        assert restarted["attempts"][0]["status"] == "uncertain"
+        assert restarted["attempts"][0]["failure_code"] == "backend_restart"
+        assert restarted["permitted_recovery_actions"] == ["mark_failed", "cancel"]
+
+        # A fresh agent process reports its persisted local evidence without
+        # re-claiming or creating a second simulated block.
+        resumed = json.loads(
+            run_agent(
+                [
+                    "mitigate",
+                    "--name",
+                    "node-a",
+                    "--state-root",
+                    str(agents_root),
+                    "--timeout",
+                    "30",
+                    "--log-level",
+                    "ERROR",
+                ]
+            ).stdout
+        )
+        assert resumed["operations"]["sync_error"] is None
+        assert resumed["operations"]["attempts_claimed"] == 0
+        assert resumed["operations"]["results_reported"] == 1
+        assert resumed["approved_execution"]["simulated_blocks_created"] == 0
+        assert resumed["total_simulated_blocks"] == 1
+        observed = operation_detail(action_id)
+        assert observed["state"] == "recovery_required"
+        assert observed["observed_state"] == "succeeded"
+        assert observed["observed_block_id"] == blocks[0][0]
+        assert observed["permitted_recovery_actions"] == [
+            "confirm_succeeded",
+            "cancel",
+        ]
+        blocks, attempts = local_snapshot()
+        assert len(blocks) == 1
+        assert len(attempts) == 1
+        assert attempts[0][2] == 1
+
+        confirmed = httpx.post(
+            f"{backend_url}/api/v1/operator/mitigation/operations/{action_id}/recovery-decision",
+            headers=headers,
+            json={
+                "decision": "confirm_succeeded",
+                "reason": "verified local simulated block after real process crash",
+            },
+            timeout=5.0,
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["operation"]["state"] == "recovered"
+
+        final = json.loads(
+            run_agent(
+                [
+                    "mitigate",
+                    "--name",
+                    "node-a",
+                    "--state-root",
+                    str(agents_root),
+                    "--timeout",
+                    "30",
+                    "--log-level",
+                    "ERROR",
+                ]
+            ).stdout
+        )
+        assert final["operations"]["attempts_claimed"] == 0
+        assert final["operations"]["results_reported"] == 0
+        assert final["total_simulated_blocks"] == 1
+        blocks, attempts = local_snapshot()
+        assert len(blocks) == 1
+        assert len(attempts) == 1
+        final_detail = operation_detail(action_id)
+        assert final_detail["state"] == "recovered"
+        assert final_detail["result_outcome"] == "succeeded"
+        assert final_detail["attempts"][0]["block_id"] == blocks[0][0]
+    finally:
+        if crash_proc is not None and crash_proc.poll() is None:
+            crash_proc.kill()
+            crash_proc.communicate(timeout=10)
+        if backend_proc is not None and backend_proc.poll() is None:
+            backend_proc.kill()
+            backend_proc.wait(timeout=10)
+        proxy.stop()
+        for handle in backend_handles:
+            handle.close()
+
+
 def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
     repo = Path(__file__).resolve().parents[2]
     runtime_dir = tmp_path / "live_runtime"
@@ -1251,6 +1705,7 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
             "AEGIS_RUNTIME_DIR": str(runtime_dir),
             "AEGIS_AGENT_BACKEND_URL": base_url,
             "AEGIS_OPERATOR_TOKEN": operator_token,
+            "AEGIS_OFFLINE_AFTER_SECONDS": "600",
             "AEGIS_LOG_LEVEL": "ERROR",
         }
     )
@@ -1321,22 +1776,196 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
             time.sleep(0.2)
         assert ready, "backend did not become healthy in time"
 
-        for name in ("node-a", "node-b", "node-c"):
-            run_agent(
+        headers = {"Authorization": f"Bearer {operator_token}"}
+
+        def dashboard_get(path: str, **params) -> dict:
+            response = httpx.get(
+                f"{base_url}/api/v1/operator/dashboard{path}",
+                headers=headers,
+                params=params,
+                timeout=5.0,
+            )
+            assert response.status_code == 200, response.text
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+            return response.json()
+
+        # Dashboard auth fails closed and malformed non-ASCII tokens are 401.
+        unauthorized = httpx.get(
+            f"{base_url}/api/v1/operator/dashboard/overview", timeout=5.0
+        )
+        assert unauthorized.status_code == 401
+        assert unauthorized.json()["error"]["code"] == "invalid_operator_token"
+        assert unauthorized.headers["Cache-Control"] == "no-store"
+        non_ascii = httpx.get(
+            f"{base_url}/api/v1/operator/dashboard/overview",
+            headers={"Authorization": "Bearer t\u00f6ken".encode("latin-1")},
+            timeout=5.0,
+        )
+        assert non_ascii.status_code == 401, non_ascii.text
+        assert non_ascii.json()["error"]["code"] == "invalid_operator_token"
+
+        # Start three independent agent processes concurrently.
+        agent_procs = [
+            (
+                name,
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "aegis_agent",
+                        "run",
+                        "--name",
+                        name,
+                        "--seed-file",
+                        str(seeds_dir / f"{name}.json"),
+                        "--state-root",
+                        str(agents_root),
+                        "--once",
+                        "--log-level",
+                        "ERROR",
+                    ],
+                    cwd=repo,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ),
+            )
+            for name in ("node-a", "node-b", "node-c")
+        ]
+        for name, proc in agent_procs:
+            stdout, stderr = proc.communicate(timeout=90)
+            assert proc.returncode == 0, f"{name}: {stdout}\n{stderr}"
+
+        overview = dashboard_get("/overview")
+        assert overview["summary"]["agents_total"] == 3
+        assert overview["summary"]["agents_online"] == 3
+        assert overview["summary"]["detections_total"] == 0
+        assert overview["summary"]["threat_reports_total"] == 0
+
+        # Benign replay must not create an actionable detection.
+        benign = run_agent(
+            [
+                "replay",
+                "--name",
+                "node-c",
+                "--pcap",
+                str(repo / "samples" / "pcap" / "benign-holdout.pcap"),
+                "--skip-ml",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        )
+        assert "rule detections: 0" in benign.stdout
+        assert "Submitted under node-c: 0 accepted" in benign.stdout
+        assert dashboard_get("/overview")["summary"]["detections_total"] == 0
+
+        suspicious = run_agent(
+            [
+                "replay",
+                "--name",
+                "node-a",
+                "--pcap",
+                str(repo / "samples" / "pcap" / "port-scan.pcap"),
+                "--skip-ml",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        )
+        assert "rule detections: 1" in suspicious.stdout
+        assert "Submitted under node-a: 1 accepted" in suspicious.stdout
+        detection_id = next(
+            line.split("id=", 1)[1].strip()
+            for line in suspicious.stdout.splitlines()
+            if line.strip().startswith("id=")
+        )
+
+        report_out = run_agent(
+            [
+                "report",
+                "--name",
+                "node-a",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        ).stdout
+        assert "1 submitted (0 idempotent duplicate(s))" in report_out
+        report_id = next(
+            line.split("report_id=", 1)[1].split()[0]
+            for line in report_out.splitlines()
+            if "report_id=" in line
+        )
+        duplicate_report = run_agent(
+            [
+                "report",
+                "--name",
+                "node-a",
+                "--detection-id",
+                detection_id,
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        ).stdout
+        assert "1 submitted (1 idempotent duplicate(s))" in duplicate_report
+
+        reports = dashboard_get("/threat-reports")
+        assert reports["page"]["total"] == 1
+        assert reports["trusted_count"] == 1
+        report_item = reports["items"][0]
+        assert str(report_item["report_id"]) == report_id
+        assert report_item["origin_node_name"] == "node-a"
+        assert report_item["threat_indicator"] == "203.0.113.50"
+        assert report_item["signature_verified"] is True
+        assert report_item["trusted"] is True
+        assert report_item["verification_basis"] == "ed25519_verified_at_ingest"
+
+        for name in ("node-b", "node-c"):
+            sync_out = run_agent(
                 [
-                    "run",
+                    "sync-intel",
                     "--name",
                     name,
-                    "--seed-file",
-                    str(seeds_dir / f"{name}.json"),
                     "--state-root",
                     str(agents_root),
-                    "--once",
                     "--log-level",
                     "ERROR",
                 ]
-            )
-        run_agent(
+            ).stdout
+            assert "1 received, 0 rejected" in sync_out
+            intel_db = agents_root / name / "intel.sqlite3"
+            connection = sqlite3.connect(intel_db)
+            try:
+                rows = connection.execute(
+                    "SELECT report_id, threat_indicator FROM received_intelligence"
+                ).fetchall()
+            finally:
+                connection.close()
+            assert rows == [(report_id, "203.0.113.50")]
+        repeated_sync = run_agent(
+            [
+                "sync-intel",
+                "--name",
+                "node-b",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        ).stdout
+        assert "0 received, 0 rejected" in repeated_sync
+
+        # A second node reports a separate detection so node-a receives trusted
+        # intelligence from another origin (own reports are never redistributed).
+        second_suspicious = run_agent(
             [
                 "replay",
                 "--name",
@@ -1350,7 +1979,9 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
                 "ERROR",
             ]
         )
-        run_agent(
+        assert "rule detections: 1" in second_suspicious.stdout
+        assert "Submitted under node-b: 1 accepted" in second_suspicious.stdout
+        second_report = run_agent(
             [
                 "report",
                 "--name",
@@ -1360,32 +1991,137 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
                 "--log-level",
                 "ERROR",
             ]
-        )
-        for name in ("node-a", "node-c"):
-            run_agent(
-                [
-                    "sync-intel",
-                    "--name",
-                    name,
-                    "--state-root",
-                    str(agents_root),
-                    "--log-level",
-                    "ERROR",
-                ]
-            )
+        ).stdout
+        assert "1 submitted (0 idempotent duplicate(s))" in second_report
+        sync_a = run_agent(
+            [
+                "sync-intel",
+                "--name",
+                "node-a",
+                "--state-root",
+                str(agents_root),
+                "--log-level",
+                "ERROR",
+            ]
+        ).stdout
+        assert "1 received, 0 rejected" in sync_a
 
-        for name in ("node-a", "node-c"):
+        # node-b: add the demo indicator to its seeded allowlist; no action.
+        allowlist_update = httpx.put(
+            f"{base_url}/api/v1/operator/nodes/node-b/policy",
+            headers=headers,
+            json={
+                "expected_version": 1,
+                "mode": "auto",
+                "allowlist": ["203.0.113.10/32", "203.0.113.50/32"],
+            },
+            timeout=5.0,
+        )
+        assert allowlist_update.status_code == 200, allowlist_update.text
+        node_b_cycle = json.loads(
             run_agent(
                 [
                     "mitigate",
                     "--name",
-                    name,
+                    "node-b",
                     "--state-root",
                     str(agents_root),
                     "--log-level",
                     "ERROR",
                 ]
-            )
+            ).stdout
+        )
+        assert node_b_cycle["evaluation"]["no_action"] == 1
+        assert node_b_cycle["evaluation"]["actions_created"] == 0
+        assert node_b_cycle["total_simulated_blocks"] == 0
+
+        # node-a: kill switch blocks evaluation; disabling lets auto execution run.
+        enable_switch = httpx.post(
+            f"{base_url}/api/v1/operator/nodes/node-a/kill-switch",
+            headers=headers,
+            json={"expected_version": 1, "enabled": True},
+            timeout=5.0,
+        )
+        assert enable_switch.status_code == 200, enable_switch.text
+        killed_cycle = json.loads(
+            run_agent(
+                [
+                    "mitigate",
+                    "--name",
+                    "node-a",
+                    "--state-root",
+                    str(agents_root),
+                    "--log-level",
+                    "ERROR",
+                ]
+            ).stdout
+        )
+        assert killed_cycle["evaluation"]["actions_created"] == 0
+        assert killed_cycle["total_simulated_blocks"] == 0
+        killed_summary = json.loads(
+            run_agent(
+                [
+                    "show-mitigations",
+                    "--name",
+                    "node-a",
+                    "--state-root",
+                    str(agents_root),
+                ]
+            ).stdout
+        )
+        assert killed_summary["actions"] == []
+        assert killed_summary["simulated_blocks"] == []
+        assert any(
+            decision["reason_code"] == "kill_switch"
+            for decision in killed_summary["decisions"]
+        )
+        disable_switch = httpx.post(
+            f"{base_url}/api/v1/operator/nodes/node-a/kill-switch",
+            headers=headers,
+            json={"expected_version": 2, "enabled": False},
+            timeout=5.0,
+        )
+        assert disable_switch.status_code == 200, disable_switch.text
+        node_a_cycle = json.loads(
+            run_agent(
+                [
+                    "mitigate",
+                    "--name",
+                    "node-a",
+                    "--state-root",
+                    str(agents_root),
+                    "--log-level",
+                    "ERROR",
+                ]
+            ).stdout
+        )
+        assert node_a_cycle["operations"]["operations_registered"] == 1
+        assert node_a_cycle["operations"]["attempts_claimed"] == 1
+        assert node_a_cycle["operations"]["results_reported"] == 1
+        assert node_a_cycle["approved_execution"] == {
+            "executed": 1,
+            "simulated_blocks_created": 1,
+            "blocked": 0,
+        }
+        assert node_a_cycle["audit_pending"] == 0
+        assert node_a_cycle["total_simulated_blocks"] == 1
+
+        # node-c: approval mode registers the operation awaiting approval.
+        node_c_cycle = json.loads(
+            run_agent(
+                [
+                    "mitigate",
+                    "--name",
+                    "node-c",
+                    "--state-root",
+                    str(agents_root),
+                    "--log-level",
+                    "ERROR",
+                ]
+            ).stdout
+        )
+        assert node_c_cycle["operations"]["attempts_claimed"] == 0
+        assert node_c_cycle["total_simulated_blocks"] == 0
 
         node_c_summary = json.loads(
             run_agent(
@@ -1420,18 +2156,25 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
                 "ERROR",
             ]
         )
-        # Repeating the auto node cycle is idempotent in the real process flow.
-        run_agent(
-            [
-                "mitigate",
-                "--name",
-                "node-a",
-                "--state-root",
-                str(agents_root),
-                "--log-level",
-                "ERROR",
-            ]
-        )
+        # Repeating both completed node cycles is idempotent.
+        for name in ("node-a", "node-c"):
+            repeated_cycle = json.loads(
+                run_agent(
+                    [
+                        "mitigate",
+                        "--name",
+                        name,
+                        "--state-root",
+                        str(agents_root),
+                        "--log-level",
+                        "ERROR",
+                    ]
+                ).stdout
+            )
+            assert repeated_cycle["operations"]["attempts_claimed"] == 0
+            assert repeated_cycle["operations"]["results_reported"] == 0
+            assert repeated_cycle["approved_execution"]["simulated_blocks_created"] == 0
+            assert repeated_cycle["audit_uploaded"] == 0
         node_a_summary = json.loads(
             run_agent(
                 [
@@ -1445,12 +2188,29 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
         )
         assert len(node_a_summary["simulated_blocks"]) == 1
         assert len(node_a_summary["attempts"]) == 1
+        assert len(node_a_summary["operations"]) == 1
         assert node_a_summary["operations"][0]["state"] == "succeeded"
+        node_c_summary = json.loads(
+            run_agent(
+                [
+                    "show-mitigations",
+                    "--name",
+                    "node-c",
+                    "--state-root",
+                    str(agents_root),
+                ]
+            ).stdout
+        )
+        assert len(node_c_summary["simulated_blocks"]) == 1
+        assert len(node_c_summary["attempts"]) == 1
+        assert len(node_c_summary["operations"]) == 1
+        assert node_c_summary["operations"][0]["state"] == "succeeded"
 
-        for name, expected_states in (
+        for name, expected_states, expected_policy_version in (
             (
                 "node-a",
                 ["requested", "policy_validation", "ready", "executing", "succeeded"],
+                3,
             ),
             (
                 "node-c",
@@ -1463,6 +2223,7 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
                     "executing",
                     "succeeded",
                 ],
+                1,
             ),
         ):
             listing = httpx.get(
@@ -1476,6 +2237,7 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
             assert len(operations) == 1
             operation = operations[0]
             assert operation["state"] == "succeeded"
+            assert operation["policy_version"] == expected_policy_version
             assert operation["retry"]["attempt_count"] == 1
             detail = httpx.get(
                 f"{base_url}/api/v1/operator/mitigation/operations/{operation['action_id']}",
@@ -1488,6 +2250,35 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
             assert [t["reason_code"] for t in payload["transitions"]][-1] == "execution_succeeded"
             assert len(payload["attempts"]) == 1
             assert payload["attempts"][0]["status"] == "succeeded"
+            assert payload["attempts"][0]["block_id"] is not None
+
+        audit_a = httpx.get(
+            f"{base_url}/api/v1/operator/mitigation/audit",
+            headers=headers,
+            params={"node": "node-a"},
+            timeout=5.0,
+        )
+        assert audit_a.status_code == 200, audit_a.text
+        assert any(item["action"] == "action.executed" for item in audit_a.json())
+        audit_c = httpx.get(
+            f"{base_url}/api/v1/operator/mitigation/audit",
+            headers=headers,
+            params={"node": "node-c"},
+            timeout=5.0,
+        )
+        assert audit_c.status_code == 200, audit_c.text
+        assert any(item["action"] == "action.executed" for item in audit_c.json())
+        audit_b = httpx.get(
+            f"{base_url}/api/v1/operator/mitigation/audit",
+            headers=headers,
+            params={"node": "node-b"},
+            timeout=5.0,
+        )
+        assert audit_b.status_code == 200, audit_b.text
+        assert not any(
+            item["action"] in ("action.executed", "block.simulated")
+            for item in audit_b.json()
+        )
 
         node_b_summary = json.loads(
             run_agent(
@@ -1502,6 +2293,149 @@ def test_isolated_multi_agent_process_integration(tmp_path: Path) -> None:
         )
         assert node_b_summary["actions"] == []
         assert node_b_summary["simulated_blocks"] == []
+        assert node_b_summary["operations"] == []
+        assert any(
+            decision["reason_code"] == "allowlisted"
+            for decision in node_b_summary["decisions"]
+        )
+
+        # M8 dashboard mirrors the real end-to-end state.
+        overview = dashboard_get("/overview")
+        summary = overview["summary"]
+        assert summary["agents_total"] == 3
+        assert summary["agents_online"] == 3
+        assert summary["detections_total"] == 2
+        assert summary["threat_reports_total"] == 2
+        assert summary["threat_reports_verified"] == 2
+        assert summary["operations_total"] == 2
+        assert summary["operations_succeeded"] == 2
+        assert summary["operations_recovery_required"] == 0
+        assert summary["approvals_approved"] == 1
+        assert summary["kill_switches_enabled"] == 0
+        assert overview["alerts"] == []
+
+        agents = dashboard_get("/agents")
+        assert agents["page"]["total"] == 3
+        assert agents["status_counts"]["online"] == 3
+        by_agent = {item["name"]: item for item in agents["items"]}
+        assert by_agent["node-a"]["kill_switch"] is False
+        assert by_agent["node-a"]["policy_version"] == 3
+        assert by_agent["node-b"]["allowlist"] == [
+            "203.0.113.10/32",
+            "203.0.113.50/32",
+        ]
+        assert by_agent["node-c"]["policy_mode"] == "approval"
+
+        reports = dashboard_get("/threat-reports")
+        assert reports["page"]["total"] == 2
+        assert reports["trusted_count"] == 2
+        assert all(item["trusted"] is True for item in reports["items"])
+
+        policy = dashboard_get("/policy")
+        policy_nodes = {node["name"]: node for node in policy["nodes"]}
+        assert policy_nodes["node-a"]["policy_version"] == 3
+        assert policy_nodes["node-b"]["allowlist"] == [
+            "203.0.113.10/32",
+            "203.0.113.50/32",
+        ]
+        assert policy_nodes["node-c"]["mode"] == "approval"
+        assert policy["kill_switch_enabled_count"] == 0
+
+        approvals = dashboard_get("/approvals", status="approved")
+        assert approvals["page"]["total"] == 1
+        assert approvals["items"][0]["threat_indicator"] == "203.0.113.50"
+
+        operations = dashboard_get("/operations")
+        assert operations["page"]["total"] == 2
+        assert {item["state"] for item in operations["items"]} == {"succeeded"}
+        assert {item["node_name"] for item in operations["items"]} == {
+            "node-a",
+            "node-c",
+        }
+        assert all(
+            item["retry"]["attempt_count"] == 1 for item in operations["items"]
+        )
+
+        activity = dashboard_get("/activity")
+        assert activity["items"]
+        activity_nodes = {item["node_name"] for item in activity["items"] if item["node_name"]}
+        assert {"node-a", "node-b", "node-c"} <= activity_nodes
+
+        analytics = dashboard_get("/analytics", window_hours=24)
+        assert analytics["mitigation"]["attempts_total"] == 2
+        assert analytics["mitigation"]["attempts_by_status"]["succeeded"] == 2
+        assert analytics["recovery"]["current_recovery_required"] == 0
+
+        # Isolated destructive tampering: backend report and local intel rows
+        # must flip to untrusted and never become actionable.
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.execute(
+                "UPDATE threat_reports SET payload_sha256 = ?", ("0" * 64,)
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        tampered_report = dashboard_get(f"/threat-reports/{report_id}")
+        assert tampered_report["signature_verified"] is False
+        assert tampered_report["trusted"] is False
+        tampered_reports = dashboard_get("/threat-reports")
+        assert tampered_reports["page"]["total"] == 2
+        assert tampered_reports["trusted_count"] == 0
+        assert all(item["trusted"] is False for item in tampered_reports["items"])
+        assert dashboard_get("/overview")["summary"]["threat_reports_total"] == 2
+        assert dashboard_get("/overview")["summary"]["threat_reports_verified"] == 0
+
+        connection = sqlite3.connect(agents_root / "node-b" / "intel.sqlite3")
+        try:
+            connection.execute(
+                "UPDATE received_intelligence SET payload_sha256 = ?", ("0" * 64,)
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        remove_allowlist = httpx.put(
+            f"{base_url}/api/v1/operator/nodes/node-b/policy",
+            headers=headers,
+            json={"expected_version": 2, "mode": "auto", "allowlist": []},
+            timeout=5.0,
+        )
+        assert remove_allowlist.status_code == 200, remove_allowlist.text
+        tampered_cycle = json.loads(
+            run_agent(
+                [
+                    "mitigate",
+                    "--name",
+                    "node-b",
+                    "--state-root",
+                    str(agents_root),
+                    "--log-level",
+                    "ERROR",
+                ]
+            ).stdout
+        )
+        assert tampered_cycle["evaluation"]["actions_created"] == 0
+        assert tampered_cycle["approved_execution"]["simulated_blocks_created"] == 0
+        assert tampered_cycle["total_simulated_blocks"] == 0
+        tampered_intel_summary = json.loads(
+            run_agent(
+                [
+                    "show-mitigations",
+                    "--name",
+                    "node-b",
+                    "--state-root",
+                    str(agents_root),
+                ]
+            ).stdout
+        )
+        assert tampered_intel_summary["actions"] == []
+        assert tampered_intel_summary["simulated_blocks"] == []
+        assert tampered_intel_summary["operations"] == []
+        assert any(
+            decision["reason_code"] == "report_not_actionable_or_unverified"
+            for decision in tampered_intel_summary["decisions"]
+        )
+        assert dashboard_get("/overview")["summary"]["operations_total"] == 2
     finally:
         process.terminate()
         try:

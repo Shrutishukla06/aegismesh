@@ -105,7 +105,9 @@ def get_current_operator(
         missing_message="Missing operator bearer token.",
         malformed_message="Operator authorization header must use the Bearer scheme.",
     )
-    if not hmac.compare_digest(token, expected):
+    # Compare UTF-8 bytes so arbitrary non-ASCII bearer input cannot raise
+    # TypeError from hmac.compare_digest and turn an auth failure into a 500.
+    if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise APIError(
             401,
             "invalid_operator_token",

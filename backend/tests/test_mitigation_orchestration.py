@@ -1535,3 +1535,169 @@ def test_m6_schema_upgrade_preserves_data_and_migrations_are_repeatable_and_atom
         assert completed["count"] == 1
     finally:
         engine.dispose()
+
+
+def test_concurrent_claims_and_duplicate_result_reports_are_safe(
+    client: TestClient, seeded
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    headers = _register(client, seeded, "node-a")
+    payload = _op_payload("203.0.113.210")
+    _create_op(client, headers, payload)
+
+    barrier = threading.Barrier(2)
+
+    def claim(attempt_id: str):
+        barrier.wait(timeout=5)
+        return _claim(client, headers, payload["action_id"], attempt_id)
+
+    attempt_ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claim_responses = list(pool.map(claim, attempt_ids))
+
+    assert [response.status_code for response in claim_responses] == [200, 200]
+    claims = [response.json() for response in claim_responses]
+    granted = [item for item in claims if item["claim_granted"] is True]
+    denied = [item for item in claims if item["claim_granted"] is False]
+    assert len(granted) == 1
+    assert len(denied) == 1
+    assert denied[0]["reason_code"] == "operation_executing"
+    granted_attempt_id = str(granted[0]["attempt"]["attempt_id"])
+
+    detail = client.get(
+        f"/api/v1/operator/mitigation/operations/{payload['action_id']}",
+        headers=_operator_headers(),
+    )
+    assert detail.status_code == 200
+    attempts = detail.json()["attempts"]
+    assert len(attempts) == 1
+    assert attempts[0]["attempt_id"] == granted_attempt_id
+    assert attempts[0]["status"] == "claimed"
+
+    block_id = str(uuid.uuid4())
+    result_body = {"outcome": "succeeded", "block_id": block_id}
+    result_barrier = threading.Barrier(2)
+
+    def report_same_result():
+        result_barrier.wait(timeout=5)
+        return _report(
+            client, headers, payload["action_id"], granted_attempt_id, result_body
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result_responses = list(pool.map(lambda _: report_same_result(), range(2)))
+
+    assert [response.status_code for response in result_responses] == [200, 200]
+    assert all(
+        response.json()["operation"]["state"] == "succeeded"
+        for response in result_responses
+    )
+    after = client.get(
+        f"/api/v1/operator/mitigation/operations/{payload['action_id']}",
+        headers=_operator_headers(),
+    ).json()
+    assert len(after["attempts"]) == 1
+    assert after["attempts"][0]["status"] == "succeeded"
+    assert after["attempts"][0]["block_id"] == block_id
+    assert after["retry"]["attempt_count"] == 1
+
+
+def test_concurrent_operation_registration_and_cancel_claim_are_safe(
+    client: TestClient, seeded
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    headers = _register(client, seeded, "node-a")
+
+    same_payload = _op_payload("203.0.113.211")
+    barrier = threading.Barrier(2)
+
+    def create_same():
+        barrier.wait(timeout=5)
+        return client.post(
+            "/api/v1/agent/mitigation/operations",
+            headers=headers,
+            json=same_payload,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        same_responses = list(pool.map(lambda _: create_same(), range(2)))
+    assert sorted(response.status_code for response in same_responses) == [200, 201]
+    assert sorted(
+        response.json()["duplicate"] for response in same_responses
+    ) == [False, True]
+    assert all(
+        response.json()["operation"]["state"] == "ready"
+        for response in same_responses
+    )
+
+    # Concurrent distinct action IDs for the same indicator: exactly one is
+    # created, the other gets a structured duplicate conflict, never a 500.
+    duplicate_barrier = threading.Barrier(2)
+
+    def create_indicator():
+        duplicate_barrier.wait(timeout=5)
+        payload = _op_payload("203.0.113.212")
+        return client.post(
+            "/api/v1/agent/mitigation/operations",
+            headers=headers,
+            json=payload,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        duplicate_responses = list(pool.map(lambda _: create_indicator(), range(2)))
+    assert sorted(response.status_code for response in duplicate_responses) == [201, 409]
+    conflict = next(
+        response for response in duplicate_responses if response.status_code == 409
+    )
+    assert conflict.json()["error"]["code"] == "operation_duplicate_indicator"
+
+    # Concurrent claim and operator cancel: one transition wins cleanly.
+    race_payload = _op_payload("203.0.113.213")
+    _create_op(client, headers, race_payload)
+    attempt_id = str(uuid.uuid4())
+    race_barrier = threading.Barrier(2)
+
+    def claim_race():
+        race_barrier.wait(timeout=5)
+        return _claim(client, headers, race_payload["action_id"], attempt_id)
+
+    def cancel_race():
+        race_barrier.wait(timeout=5)
+        return client.post(
+            f"/api/v1/operator/mitigation/operations/{race_payload['action_id']}/cancel",
+            headers=_operator_headers(),
+            json={"reason": "race cancellation"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claim_future = pool.submit(claim_race)
+        cancel_future = pool.submit(cancel_race)
+        claim_response = claim_future.result(timeout=10)
+        cancel_response = cancel_future.result(timeout=10)
+
+    assert claim_response.status_code == 200
+    assert cancel_response.status_code in (200, 409)
+    detail = client.get(
+        f"/api/v1/operator/mitigation/operations/{race_payload['action_id']}",
+        headers=_operator_headers(),
+    )
+    assert detail.status_code == 200
+    body = detail.json()
+    if cancel_response.status_code == 200:
+        assert cancel_response.json()["operation"]["state"] == "cancelled"
+        assert claim_response.json()["claim_granted"] is False
+        assert claim_response.json()["reason_code"] == "operation_cancelled"
+        assert body["state"] == "cancelled"
+        assert body["attempts"] == []
+    else:
+        assert cancel_response.json()["error"]["code"] == "operation_not_cancellable"
+        assert claim_response.json()["claim_granted"] is True
+        assert body["state"] == "executing"
+        assert len(body["attempts"]) == 1
+    states = [item["new_state"] for item in body["transitions"]]
+    assert len(states) == len(set(states)), states
+    assert states[-1] == body["state"]

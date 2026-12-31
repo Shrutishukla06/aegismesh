@@ -459,6 +459,21 @@ def test_verify_report_independent_verification_matrix() -> None:
         "invalid_signature",
     )
 
+    for malformed_signature in (
+        "not-base64 at all!",
+        base64.b64encode(b"\x00" * 63).decode("ascii"),
+        base64.b64encode(b"\x00" * 65).decode("ascii"),
+        "sig\u00e9nature",
+    ):
+        malformed_raw = dict(raw)
+        malformed_raw["signature"] = malformed_signature
+        malformed = ThreatReportRecord.model_validate(malformed_raw)
+        assert verify_report(malformed, origin)[:3] == (
+            False,
+            True,
+            "invalid_signature",
+        )
+
     # A different valid key on the origin identity cannot verify this signature.
     other_key = generate_ed25519_private_key()
     other_public = encode_public_key(other_key.public_key())
@@ -659,6 +674,12 @@ def test_sync_intel_quarantines_invalid_records_and_keeps_processing(
     signature_bad["signature"] = base64.b64encode(b"\x00" * 64).decode("ascii")
     expected_rejections[signature_bad["report_id"]] = "invalid_signature"
 
+    malformed_signature_bad = _signed_dict(
+        key_sig, origin_sig, received_at=_at(4)
+    )
+    malformed_signature_bad["signature"] = "not-base64 at all!"
+    expected_rejections[malformed_signature_bad["report_id"]] = "invalid_signature"
+
     ml_bad = _signed_dict(key_ml, origin_ml, received_at=_at(4))
     ml_bad.update(
         {"engine": "ml", "rule_id": ML_ANOMALY_RULE_ID, "severity": "info"}
@@ -690,6 +711,7 @@ def test_sync_intel_quarantines_invalid_records_and_keeps_processing(
         schema_bad,
         hash_bad,
         signature_bad,
+        malformed_signature_bad,
         ml_bad,
         info_bad,
         mismatch_bad,
@@ -740,6 +762,47 @@ def test_sync_intel_quarantines_invalid_records_and_keeps_processing(
     with _client_for(backend) as client:
         second = sync_intel(receiver, client, state_root, page_size=3)
     assert second == {"pages": 0, "received": 0, "rejected": 0, "complete": True}
+    assert _db_state(state_root, receiver.name) == state
+
+
+def test_sync_intel_conflicting_duplicate_report_id_is_skipped_not_overwritten(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "agents"
+    receiver = _identity("node-receiver")
+    key, origin = _make_origin("node-a")
+    report_id = uuid.uuid4()
+    first = _signed_dict(
+        key,
+        origin,
+        received_at=_at(0),
+        report_id=report_id,
+        title="First trusted title",
+    )
+    conflicting = _signed_dict(
+        key,
+        origin,
+        received_at=_at(1),
+        report_id=report_id,
+        title="Conflicting second title",
+    )
+    backend = _FakeIntelBackend([first, conflicting], {origin.name: origin})
+
+    with _client_for(backend) as client:
+        result = sync_intel(receiver, client, state_root)
+
+    assert result == {"pages": 1, "received": 1, "rejected": 0, "complete": True}
+    state = _db_state(state_root, receiver.name)
+    assert len(state["received"]) == 1
+    stored = state["received"][0]
+    assert stored["report_id"] == str(report_id)
+    assert json.loads(stored["raw_record_json"])["title"] == "First trusted title"
+    # The cursor still advances past both envelopes so sync cannot stall.
+    assert _parse_cursor_key(state["cursor"]) == _record_key(conflicting)
+
+    with _client_for(backend) as client:
+        again = sync_intel(receiver, client, state_root)
+    assert again == {"pages": 0, "received": 0, "rejected": 0, "complete": True}
     assert _db_state(state_root, receiver.name) == state
 
 
