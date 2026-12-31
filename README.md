@@ -1195,7 +1195,7 @@ in [`SECURITY.md`](SECURITY.md). In brief:
 
 ### Integrated end-to-end demonstration (Phase 3)
 
-This is the concise, reproducible 5?8 minute demo sequence. It uses only
+This is the concise, reproducible 5–8 minute demo sequence. It uses only
 checked-in commands and is exercised in-process/real-process by the Stage B/B.2
 tests below. Start from a clean `runtime/` and complete the quick start through
 seeding, building/serving the SPA, starting the backend with an operator token,
@@ -1204,7 +1204,7 @@ The seeded policies are deliberately different: `node-a` is `auto`, `node-b`
 is `auto` with `203.0.113.10/32` allowlisted, and `node-c` requires operator
 approval. The port-scan capture uses indicator `203.0.113.50`.
 
-**Step 0 ? Fleet and authenticated monitoring boundary (M0/M1/M8).**
+**Step 0 — Fleet and authenticated monitoring boundary (M0/M1/M8).**
 
 ```powershell
 # Terminal 1: after building frontend/dist once (see quick start)
@@ -1227,7 +1227,7 @@ the sign-in card and makes no dashboard request before sign-in.
 Demonstrates: independent agent identities/heartbeats, seeded divergent
 policies, and the fail-closed operator-token boundary.
 
-**Step 1 ? Benign replay (M2; optional M3 note).**
+**Step 1 — Benign replay (M2; optional M3 note).**
 
 ```powershell
 .\.venv\Scripts\python.exe -m aegis_agent replay --name node-c --pcap samples\pcap\benign-holdout.pcap --skip-ml
@@ -1241,7 +1241,7 @@ false positive on the synthetic benign holdout. Optional M3 variant: after
 which remain `engine=ml`/`informational=true` and are never reportable or
 actionable in later steps.
 
-**Step 2 ? Suspicious replay, signed report, persistence and verification (M2/M4).**
+**Step 2 — Suspicious replay, signed report, persistence and verification (M2/M4).**
 
 ```powershell
 .\.venv\Scripts\python.exe -m aegis_agent replay --name node-a --pcap samples\pcap\port-scan.pcap --skip-ml
@@ -1266,7 +1266,7 @@ Demonstrates: canonical payload hashing, Ed25519 signing with the agent key,
 backend ownership/detection-evidence checks, durable report storage, audit
 event, and byte-identical idempotent retry.
 
-**Step 3 ? Cross-agent sharing and independent receiver verification (M5).**
+**Step 3 — Cross-agent sharing and independent receiver verification (M5).**
 
 ```powershell
 .\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-b
@@ -1283,7 +1283,7 @@ Demonstrates: durable cursor pagination, local persistence in
 `intel.sqlite3`, independent schema/hash/signature/origin/fingerprint
 re-verification, idempotent replay and self-exclusion.
 
-**Step 4 ? Operator policy, allowlist and kill-switch gates (M6).**
+**Step 4 — Operator policy, allowlist and kill-switch gates (M6).**
 
 ```powershell
 .\.venv\Scripts\python.exe -m aegis_backend.cli show-policy --node node-b
@@ -1306,7 +1306,7 @@ Demonstrates: optimistic policy versioning/audit and the emergency kill-switch
 gate refusing new simulated actions. (The backend CLI uses direct local DB
 access; HTTP/UI operator routes require the bearer token.)
 
-**Step 5 ? Auto, allowlist and operator-approval outcomes (M6/M7).**
+**Step 5 — Auto, allowlist and operator-approval outcomes (M6/M7).**
 
 ```powershell
 .\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a
@@ -1342,7 +1342,7 @@ Demonstrates: three independent per-node policy outcomes for the same shared
 signed report, operator-gated execution, simulated-only enforcement, and
 idempotent M7 orchestration.
 
-**Step 6 ? M7 lifecycle, attempts, transitions and audit (M7).**
+**Step 6 — M7 lifecycle, attempts, transitions and audit (M7).**
 
 ```powershell
 .\.venv\Scripts\python.exe -m aegis_backend.cli list-operations --node node-a
@@ -1363,7 +1363,7 @@ Demonstrates: backend lifecycle authority, explicit claim/result reporting,
 append-only transition history and mirrored audit, all as simulation records
 rather than firewall changes.
 
-**Step 7 ? M8 dashboard state (M8).**
+**Step 7 — M8 dashboard state (M8).**
 
 Open `http://127.0.0.1:8000/` and sign in with the operator token. Expected/
 observe: Overview shows 3 online agents, 1 detection, 1 threat report (1

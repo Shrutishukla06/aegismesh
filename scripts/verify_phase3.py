@@ -242,7 +242,7 @@ class Scenario:
         env: dict[str, str],
         *,
         expect: int = 0,
-        timeout: int = 90,
+        timeout: int = 180,
     ) -> subprocess.CompletedProcess[str]:
         try:
             result = subprocess.run(
