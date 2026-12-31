@@ -82,6 +82,20 @@ from aegis_contracts import (
 _SEVERITIES = ("critical", "high", "medium", "low", "info")
 _THREAT_SEVERITIES = ("critical", "high", "medium", "low")
 
+
+def _contains_pattern(term: str) -> str:
+    """Build a literal, case-insensitive substring LIKE pattern.
+
+    User-supplied ``%``, ``_`` and the escape character are escaped so that
+    search input is matched literally instead of acting as a wildcard.
+    """
+
+    escaped = (
+        term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    return f"%{escaped}%"
+
+
 _SENSITIVE_KEY_FRAGMENTS = (
     "api_key",
     "apikey",
@@ -629,13 +643,14 @@ def list_activity_events(
     if to_utc is not None:
         base_conditions.append(Event.occurred_at <= to_utc)
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
+        pattern = _contains_pattern(search.strip())
         base_conditions.append(
             or_(
-                Event.action.ilike(pattern),
-                Event.entity_id.ilike(pattern),
-                Event.actor_id.ilike(pattern),
-                cast(Event.details, Text).ilike(pattern),
+                Event.action.ilike(pattern, escape="\\"),
+                Event.entity_type.ilike(pattern, escape="\\"),
+                Event.entity_id.ilike(pattern, escape="\\"),
+                Event.actor_id.ilike(pattern, escape="\\"),
+                cast(Event.details, Text).ilike(pattern, escape="\\"),
             )
         )
     if impossible:
@@ -929,14 +944,14 @@ def list_dashboard_threat_reports(
         parsed = severity if isinstance(severity, DetectionSeverity) else DetectionSeverity(severity)
         conditions.append(ThreatReport.severity == parsed.value)
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
+        pattern = _contains_pattern(search.strip())
         conditions.append(
             or_(
-                ThreatReport.title.ilike(pattern),
-                ThreatReport.threat_indicator.ilike(pattern),
-                ThreatReport.rule_id.ilike(pattern),
-                ThreatReport.origin_node_name.ilike(pattern),
-                cast(ThreatReport.id, Text).ilike(pattern),
+                ThreatReport.title.ilike(pattern, escape="\\"),
+                ThreatReport.threat_indicator.ilike(pattern, escape="\\"),
+                ThreatReport.rule_id.ilike(pattern, escape="\\"),
+                ThreatReport.origin_node_name.ilike(pattern, escape="\\"),
+                cast(ThreatReport.id, Text).ilike(pattern, escape="\\"),
             )
         )
     for condition in conditions:
@@ -957,7 +972,17 @@ def list_dashboard_threat_reports(
         select(ThreatReport.severity, func.count()).group_by(ThreatReport.severity)
     ).all():
         severity_counts[str(raw_severity)] = int(count)
-    trusted_count = _count(session, select(func.count()).select_from(ThreatReport))
+    # Count only reports whose stored hash/signature still verify against the
+    # origin node's registered key, matching the per-item live verification.
+    trusted_count = sum(
+        1
+        for report_row, public_key in session.execute(
+            select(ThreatReport, Node.public_key).join(
+                Node, Node.id == ThreatReport.node_id
+            )
+        ).all()
+        if _report_signature_verified(report_row, public_key)
+    )
     return DashboardThreatReportList(
         generated_at=now,
         items=items,
@@ -1005,12 +1030,12 @@ def list_dashboard_operations(
         )
         conditions.append(MitigationOperation.state == parsed.value)
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
+        pattern = _contains_pattern(search.strip())
         conditions.append(
             or_(
-                MitigationOperation.threat_indicator.ilike(pattern),
-                cast(MitigationOperation.action_id, Text).ilike(pattern),
-                Node.name.ilike(pattern),
+                MitigationOperation.threat_indicator.ilike(pattern, escape="\\"),
+                cast(MitigationOperation.action_id, Text).ilike(pattern, escape="\\"),
+                Node.name.ilike(pattern, escape="\\"),
             )
         )
     for condition in conditions:
@@ -1071,12 +1096,12 @@ def list_dashboard_approvals(
         parsed = status if isinstance(status, ApprovalStatus) else ApprovalStatus(status)
         conditions.append(MitigationApproval.status == parsed.value)
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
+        pattern = _contains_pattern(search.strip())
         conditions.append(
             or_(
-                MitigationApproval.threat_indicator.ilike(pattern),
-                cast(MitigationApproval.action_id, Text).ilike(pattern),
-                Node.name.ilike(pattern),
+                MitigationApproval.threat_indicator.ilike(pattern, escape="\\"),
+                cast(MitigationApproval.action_id, Text).ilike(pattern, escape="\\"),
+                Node.name.ilike(pattern, escape="\\"),
             )
         )
     for condition in conditions:

@@ -8,9 +8,10 @@ FastAPI routes and the agent HTTP client.
 from __future__ import annotations
 
 import ipaddress
+import math
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -52,6 +53,25 @@ def canonicalize_allowlist(values: list[str]) -> list[str]:
     return unique
 
 
+def ensure_finite_numbers(value: Any) -> Any:
+    """Reject NaN/Infinity recursively so JSON storage and responses stay valid."""
+
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("JSON numbers must be finite")
+        return value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            ensure_finite_numbers(key)
+            ensure_finite_numbers(item)
+        return value
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            ensure_finite_numbers(item)
+        return value
+    return value
+
+
 class PolicySnapshot(BaseModel):
     """Current per-node policy returned to an authenticated agent."""
 
@@ -89,7 +109,7 @@ class AgentRegisterResponse(BaseModel):
 
 
 class HeartbeatRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     agent_version: str = Field(min_length=1, max_length=50)
     hostname: str = Field(min_length=1, max_length=255)
@@ -138,7 +158,7 @@ class FlowRecord(BaseModel):
     divisor so single-packet flows do not produce unbounded values.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     flow_id: str = Field(min_length=8, max_length=64)
     source_ip: str = Field(min_length=1, max_length=64)
@@ -211,7 +231,7 @@ class DetectionReport(BaseModel):
     sharing/mitigation stages can exclude them from automatic action.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     detection_id: UUID
     engine: DetectionEngine
@@ -225,6 +245,12 @@ class DetectionReport(BaseModel):
     detected_at: datetime
     evidence: list[FlowRecord] = Field(min_length=1, max_length=50)
     details: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+
+    @field_validator("details")
+    @classmethod
+    def _finite_details(cls, value: dict[str, Any]) -> dict[str, Any]:
+        ensure_finite_numbers(value)
+        return value
 
     @model_validator(mode="after")
     def _validate_engine_disposition(self) -> DetectionReport:
@@ -269,7 +295,7 @@ class ThreatReportPayload(BaseModel):
     detection.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = THREAT_REPORT_SCHEMA_VERSION
     report_id: UUID

@@ -12,7 +12,32 @@ from aegis_backend.errors import APIError
 from aegis_backend.models import Detection, Node
 from aegis_backend.services.audit import record_event
 from aegis_backend.time_utils import as_utc, utcnow
-from aegis_contracts import DetectionEngine, DetectionRecord, DetectionReport
+from aegis_contracts import (
+    DetectionEngine,
+    DetectionRecord,
+    DetectionReport,
+    canonical_json_bytes,
+)
+
+
+def _detection_matches(existing: Detection, report: DetectionReport) -> bool:
+    """Return True only for an exact idempotent detection replay."""
+
+    return (
+        existing.engine == report.engine.value
+        and existing.rule_id == report.rule_id
+        and existing.title == report.title
+        and existing.explanation == report.explanation
+        and existing.severity == report.severity.value
+        and bool(existing.informational) == report.informational
+        and existing.source_ip == report.source_ip
+        and existing.destination_ip == report.destination_ip
+        and as_utc(existing.detected_at) == as_utc(report.detected_at)
+        and canonical_json_bytes([flow.model_dump(mode="json") for flow in report.evidence])
+        == canonical_json_bytes(list(existing.evidence or []))
+        and canonical_json_bytes(report.details)
+        == canonical_json_bytes(dict(existing.details or {}))
+    )
 
 
 def ingest_detection(
@@ -36,6 +61,12 @@ def ingest_detection(
                 409,
                 "detection_id_conflict",
                 "This detection_id is already owned by another node.",
+            )
+        if not _detection_matches(existing, report):
+            raise APIError(
+                409,
+                "detection_id_conflict",
+                "This detection_id is already stored with different content.",
             )
         return existing, False
 

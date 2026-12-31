@@ -77,7 +77,7 @@ export function ThreatsPage({ token, refreshMs }: PageProps) {
 
       {data && (
         <>
-          <div className="stat-grid stat-grid-compact">
+          <div className="stat-grid stat-grid-compact stat-grid-six">
             <StatCard
               label="Reports in view"
               value={formatNumber(data.page.total)}

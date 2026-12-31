@@ -116,7 +116,7 @@ export function AnalyticsPage({ token, refreshMs }: PageProps) {
         <ErrorBanner message={error} code={errorCode} stale onRetry={refresh} />
       )}
 
-      <div className="stat-grid">
+      <div className="stat-grid stat-grid-six">
         <StatCard
           label="Detections in window"
           value={formatNumber(windowTotals.detections)}

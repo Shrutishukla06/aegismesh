@@ -27,6 +27,9 @@ from aegis_contracts import (
 )
 
 _AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
+# Identity and seed documents are tiny JSON files. Bounding the read prevents a
+# corrupt or hostile local file from forcing unbounded memory use.
+_MAX_LOCAL_DOCUMENT_BYTES = 64 * 1024
 
 
 class IdentityError(ValueError):
@@ -109,11 +112,21 @@ def _write_private_text(path: Path, text: str) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def load_seed_file(path: Path) -> SeedFile:
+def _read_local_document(path: Path, *, label: str) -> str:
     try:
-        raw = path.read_text(encoding="utf-8")
+        size = path.stat().st_size
     except OSError as exc:
-        raise IdentityError(f"Cannot read seed file: {path}") from exc
+        raise IdentityError(f"Cannot read {label}: {path}") from exc
+    if size > _MAX_LOCAL_DOCUMENT_BYTES:
+        raise IdentityError(f"{label.capitalize()} is too large: {path}")
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IdentityError(f"Cannot read {label}: {path}") from exc
+
+
+def load_seed_file(path: Path) -> SeedFile:
+    raw = _read_local_document(path, label="seed file")
     try:
         seed = SeedFile.model_validate_json(raw)
     except ValidationError as exc:
@@ -177,10 +190,7 @@ def save_identity(path: Path, identity: AgentIdentity) -> None:
 
 
 def load_identity(path: Path) -> AgentIdentity:
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise IdentityError(f"Cannot read local identity: {path}") from exc
+    raw = _read_local_document(path, label="local identity")
     try:
         identity = AgentIdentity.model_validate_json(raw)
     except ValidationError as exc:

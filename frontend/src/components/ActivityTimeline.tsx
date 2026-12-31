@@ -38,7 +38,10 @@ export function ActivityFeed({ events }: { events: ActivityEvent[] }) {
         const isOpen = expanded.has(event.event_id);
         return (
           <li key={event.event_id} className="activity-item">
-            <span className="timeline-dot" aria-hidden="true" />
+            <span
+              className={`timeline-dot timeline-dot-${event.category}`}
+              aria-hidden="true"
+            />
             <div className="activity-body">
               <div className="timeline-head">
                 <strong>{event.summary}</strong>

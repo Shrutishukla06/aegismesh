@@ -12,6 +12,7 @@ import { formatDateTime, formatNumber, humanize, sortedEntries } from "../format
 import { BarList } from "../components/Charts";
 import {
   AvailabilityList,
+  Badge,
   EmptyState,
   ErrorBanner,
   LoadingState,
@@ -87,6 +88,12 @@ export function IntelligenceSharingPage({ token, refreshMs }: PageProps) {
             with origin attribution and verification evidence.
           </p>
         </div>
+        {reports.data && (
+          <div className="badge-row">
+            <Badge tone="ok">{formatNumber(reports.data.trusted_count)} trusted reports</Badge>
+            <Badge tone="info">Pull-based sharing</Badge>
+          </div>
+        )}
       </div>
 
       {error && (
@@ -118,8 +125,14 @@ export function IntelligenceSharingPage({ token, refreshMs }: PageProps) {
           />
           <StatCard
             label="Intelligence events"
-            value={formatNumber(activity.data?.page.total ?? 0)}
-            hint="Recorded threat_report.recorded events"
+            value={activity.data ? formatNumber(activity.data.page.total) : "—"}
+            hint={
+              activity.error
+                ? "Intelligence activity unavailable"
+                : activity.data
+                  ? "Recorded threat_report.recorded events"
+                  : "Loading intelligence events…"
+            }
             tone="purple"
           />
           <StatCard
@@ -234,7 +247,10 @@ export function IntelligenceSharingPage({ token, refreshMs }: PageProps) {
             <ul className="compact-timeline">
               {activity.data.items.map((event) => (
                 <li key={event.event_id}>
-                  <span className="timeline-dot" aria-hidden="true" />
+                  <span
+                    className={`timeline-dot timeline-dot-${event.category}`}
+                    aria-hidden="true"
+                  />
                   <div>
                     <div className="timeline-head">
                       <strong>{event.summary}</strong>

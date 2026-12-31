@@ -20,6 +20,7 @@ from aegis_contracts.mitigation import (
     MitigationActionType,
     MitigationDecisionOutcome,
 )
+from aegis_contracts.models import ensure_finite_numbers
 
 
 def _utc(value: datetime) -> datetime:
@@ -378,7 +379,7 @@ class OperationClaimResponse(BaseModel):
 class AttemptResultRequest(BaseModel):
     """Explicit outcome report from the owning agent for its active attempt."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     outcome: MitigationAttemptOutcome
     failure_class: MitigationFailureClass | None = None
@@ -387,6 +388,12 @@ class AttemptResultRequest(BaseModel):
     )
     block_id: UUID | None = None
     details: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("details")
+    @classmethod
+    def _finite_details(cls, value: dict[str, Any]) -> dict[str, Any]:
+        ensure_finite_numbers(value)
+        return value
 
     @model_validator(mode="after")
     def _validate_outcome_fields(self) -> AttemptResultRequest:
@@ -424,7 +431,7 @@ class AttemptResultResponse(BaseModel):
 class OperationReconcileRequest(BaseModel):
     """Agent observation used to reconcile an interrupted/uncertain attempt."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     attempt_id: UUID
     observed_state: MitigationRecoveryObservedState
@@ -434,6 +441,12 @@ class OperationReconcileRequest(BaseModel):
         default=None, max_length=64, pattern=r"^[a-z][a-z0-9_.-]*$"
     )
     details: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("details")
+    @classmethod
+    def _finite_details(cls, value: dict[str, Any]) -> dict[str, Any]:
+        ensure_finite_numbers(value)
+        return value
 
     @model_validator(mode="after")
     def _validate_observation(self) -> OperationReconcileRequest:

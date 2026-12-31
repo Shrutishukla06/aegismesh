@@ -6,7 +6,7 @@ Servers B and C verify it and decide independently whether to simulate a
 block.** This repository is a hackathon build of that idea; it is not a
 production security product.
 
-## Current status: Phase 2 M8 complete (M0-M8 complete)
+## Current status: Phase 3 complete (M0-M8 integrated, adversarially tested and hardened)
 
 Implemented and verified:
 
@@ -84,6 +84,21 @@ Implemented and verified:
   `AEGIS_FRONTEND_DIST_DIR` so UI and APIs share one origin. All mitigation
   remains simulation-only; no firewall or OS configuration is modified
   anywhere.
+- **Phase 3 end-to-end integration, adversarial verification and hardening:**
+  added a reusable nine-scenario integration suite (A-I) covering automatic
+  and approval-gated mitigation, multi-agent signed sharing, invalid-signature
+  rejection, kill switch, duplicate/idempotency handling, agent disconnection,
+  backend restart reconciliation and uncertain/recovery workflows; adversarial
+  suites for hostile API/CLI/local-file inputs, cryptographic tampering and
+  replay, transaction rollback and SQLite locking; and a real-process live
+  harness (`scripts/verify_phase3.py`) exercising the built M8 SPA, real
+  backend and agent CLIs, persistence, live verification and secret redaction.
+  Confirmed defects were fixed with regression tests: request-body limits,
+  non-finite JSON rejection, detection content-conflict checks, live
+  `trusted_count` verification, literal dashboard search escaping, auth-before-
+  state-change ordering on dashboard reads, bounded local identity/seed reads
+  and strict CLI numeric validation. Findings and residual risks are recorded
+  in [`SECURITY.md`](SECURITY.md). All mitigation remains simulation-only.
 
 ## How the pieces fit together
 
@@ -174,6 +189,7 @@ AegisMesh-Prototype/
 |-- .env.example
 |-- .gitignore
 |-- README.md
+|-- SECURITY.md                 # Phase 3 findings, remediation and residual risks
 |-- pytest.ini
 |-- requirements.txt
 |-- requirements-dev.txt
@@ -250,7 +266,8 @@ AegisMesh-Prototype/
 |-- samples/pcap/               # deterministic SYNTHETIC demo captures
 |-- scripts/
 |   |-- generate_demo_pcaps.py  # reproducible fixture generator (fixed seed)
-|   `-- evaluate_detection.py   # rule + ML evaluation on the synthetic samples
+|   |-- evaluate_detection.py   # rule + ML evaluation on the synthetic samples
+|   `-- verify_phase3.py        # isolated live A-I + adversarial + secret-scan harness
 `-- runtime/                    # gitignored: DB, seeds, identities, models, logs, live checks
 ```
 
@@ -996,6 +1013,164 @@ not mutate operations, policy or approvals.
   non-default API origin. No dashboard-specific backend polling setting is
   required.
 
+### Phase 3 end-to-end integration, adversarial verification and hardening
+
+Phase 3 connects the M1-M8 pieces into one verifiable path and hardens the
+boundaries between them. No new product domain or enforcement capability was
+added: mitigation remains simulation-only, and the dashboard remains read-only.
+
+#### End-to-end data flow
+
+```text
+ Synthetic PCAP/PCAPNG (checked-in fixtures)
+        |
+        v
+ [agent process: replay]  offline Scapy decode -> payload-free flow features
+        |                -> rule detections (actionable) + ML alerts (informational)
+        |  POST /api/v1/agent/detections        [node bearer API key]
+        v
+ [FastAPI backend]  validate contract/ownership/idempotency -> persist detections
+        |           (SQLite) + append audit Event
+        v
+ [agent process: report]  select owned actionable rule detection only
+        |                -> canonical unsigned payload -> SHA-256 -> sign with local Ed25519 key
+        |  POST /api/v1/agent/threat-reports   [node bearer API key]
+        v
+ [FastAPI backend]  verify origin from key, canonical hash, Ed25519 signature,
+        |           detection ownership/actionability, replay/conflict rules
+        |           -> persist threat_reports + audit Event
+        v
+ [other agent: sync-intel]  GET /api/v1/agent/threat-reports (cursor, self-excluded)
+        |                   GET /api/v1/agent/nodes/{origin}/identity (public key)
+        |                   independently re-verify schema, hash, signature, fingerprint
+        |                   -> local received_intelligence OR rejected_reports quarantine
+        |                   -> durable local cursor (only after full page processed)
+        v
+ [agent: mitigate]  GET /api/v1/agent/policy (fresh snapshot + kill switch)
+        |           -> local gates: verified intelligence, actionable, kill switch,
+        |              mode, allowlist, duplicate action, then auto or approval
+        |  POST /api/v1/agent/mitigation/operations (+ claim/result/reconcile)
+        v
+ [backend M7 authority]  validate lifecycle/ownership/fresh policy version/
+        |                approval/retry/recovery gates -> claim attempt
+        v
+ [agent local execution]  write simulated_blocks row only (never a firewall/OS action)
+        |                -> local attempt/action/audit persisted in mitigation.sqlite3
+        |                -> report outcome; reconcile from local evidence after failures
+        v
+ [operator + dashboard]  authenticated operator APIs/CLI for policy, kill switch,
+                         approvals, retry, cancellation, recovery decisions;
+                         GET /api/v1/operator/dashboard/* for read-only aggregation,
+                         live Ed25519 verification, redaction and React polling UI
+```
+
+#### Component responsibilities and communication
+
+| Component | Owns | Does not do |
+|---|---|---|
+| Independent agent (`node-a`, `node-b`, `node-c`) | Offline detection/replay, Ed25519 identity/private key, signed reports, independent intelligence verification, local policy gates, local simulated-block evidence, retry/reconcile cycles | Open listening ports, contact other agents, read the backend database, execute real network/firewall changes, bypass backend operation claims |
+| FastAPI backend | Agent/node auth, ingestion validation, shared-report cursor API, policy/approval storage, M7 operation lifecycle/attempt/retry/recovery authority, audit mirror, dashboard aggregation | Sign reports as an agent, execute mitigation, treat unverified reports as trusted, mutate on unauthenticated dashboard reads |
+| Shared contracts (`aegis_contracts`) | Strict request/response/record schemas, canonical JSON, hash/sign/verify helpers, policy/approval/lifecycle/dashboard models | Perform I/O, make policy decisions or hold secrets |
+| React dashboard SPA | Authenticated read-only display, polling/connection/stale states, filters and detail panels | Mutate policy/approvals/operations, evaluate policy, execute mitigation or hold tokens outside browser memory |
+
+- **Communication:** agents make outbound HTTP/JSON requests only, using a
+  per-node bearer API key and a loopback base URL by default. The operator
+  browser uses `GET /api/v1/operator/dashboard/*` with the shared operator
+  bearer token. There is no agent-to-agent channel, push channel or background
+  worker; mitigation cycles and operator decisions drive progress.
+- **Crypto trust chain:** private Ed25519 keys are generated and stored locally
+  by each agent and never sent; the public key is registered once. Report
+  envelopes are signed over a canonical unsigned payload, verified at backend
+  ingest and re-verified by each receiving agent against the origin's
+  registered public key/fingerprint. Policy snapshots, approvals and lifecycle
+  records are authenticated by bearer-token transport and version/lifecycle
+  checks, not individually backend-signed.
+- **Persistence:** the backend owns `runtime/aegis.db` (nodes, events,
+  detections, reports, approvals, audit mirror, operations/attempts/transitions);
+  each agent owns `state.sqlite3`, `intel.sqlite3` and `mitigation.sqlite3`
+  plus its `identity.json`; all runtime state is gitignored. Restarting the
+  backend runs M7 reconciliation, and agents reconcile local evidence against
+  backend state on later cycles without blind re-execution.
+- **Boundaries and deployment:** single backend process, loopback plain HTTP,
+  SQLite persistence, build-time Vite SPA optionally served by the backend,
+  simulation-only mitigation. TLS, multi-worker deployment, real operator
+  accounts, rate limiting and real enforcement are intentionally out of scope;
+  see [`SECURITY.md`](SECURITY.md).
+
+#### Reproducible demo and verification
+
+The detailed startup, authentication, scenario and API commands are in
+[Quick start](#quick-start-powershell-repository-root) above. A compact live
+walkthrough after `init-db`, `seed-nodes`, `train-ml` and starting the backend
+with an operator token (and agents in three terminals) is:
+
+```powershell
+# node-b detects and signs a port-scan report (indicator 203.0.113.50)
+.\.venv\Scripts\python.exe -m aegis_agent replay --name node-b --pcap samples\pcap\port-scan.pcap
+.\.venv\Scripts\python.exe -m aegis_agent report --name node-b
+
+# node-a (auto policy) independently verifies it, then simulates a block
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-a
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-a
+
+# node-c (approval policy) verifies it and requests operator approval
+.\.venv\Scripts\python.exe -m aegis_agent sync-intel --name node-c
+.\.venv\Scripts\python.exe -m aegis_agent mitigate --name node-c
+```
+
+Inspect state with `show-mitigations`, backend CLI commands (`list-operations`,
+`list-approvals`, `list-events`, etc.) and the dashboard at
+`http://127.0.0.1:8000/` when started with `AEGIS_FRONTEND_DIST_DIR=frontend/dist`
+and `AEGIS_OPERATOR_TOKEN`. Use the existing M6/M7 operator API/CLI commands to
+approve node-c's request, enable/disable the kill switch, retry or resolve
+recovery-required operations. Stop demo agents and the backend with `Ctrl+C`;
+runtime state persists across restarts. To reset the demo, stop all processes
+and delete the gitignored `runtime/` directory, then repeat the initialise/seed/
+train steps.
+
+For a fully automated, isolated live run (fresh DB/backend/port per scenario,
+real Uvicorn and agent CLI processes, built SPA, adversarial checks and secret
+scan):
+
+```powershell
+cd frontend
+npm run build
+cd ..
+.\.venv\Scripts\python.exe scripts\verify_phase3.py
+```
+
+The harness uses `runtime/phase3_live/` (gitignored), covers scenarios A-I:
+automatic simulated mitigation, approval-gated flow, multi-agent signed sharing
+with pagination, invalid-signature rejection/quarantine, kill-switch block and
+resume, duplicate intelligence/action suppression, agent disconnection and
+stale-heartbeat reconciliation, backend restart recovery, and uncertain/
+operator recovery decisions. It then checks dashboard/API auth boundaries,
+request-size and input validation, CLI/local-file hardening, literal search,
+and that operator tokens, API keys and private-key material never appear in
+command outputs, dashboard payloads, backend logs or database bytes.
+
+#### Phase 3 hardening summary
+
+Confirmed findings, remediation evidence and remaining limitations are recorded
+in [`SECURITY.md`](SECURITY.md). In brief:
+
+- HTTP request bodies are bounded (`AEGIS_MAX_REQUEST_BODY_BYTES`, default
+  2 MiB) with fail-closed `413`/`400` JSON errors for declared, chunked and
+  invalid lengths.
+- Non-finite JSON numbers (`NaN`/`Infinity`) are rejected across contracts and
+  API boundaries; detection same-ID replays with changed content return `409
+  detection_id_conflict` instead of silently succeeding.
+- Dashboard `trusted_count` uses live Ed25519 verification matching per-item
+  results, search input is matched literally (escaped `LIKE` wildcards), and
+  unauthenticated dashboard reads cannot trigger stale-operation expiry.
+- Agent seed/identity reads are capped at 64 KiB and convert invalid UTF-8/I/O
+  failures to secret-free `IdentityError`s; CLI timeouts must be finite and
+  positive and `report --limit` is bounded to 1-500.
+- Dashboard usability/data-honesty polish: Escape closes the detail drawer,
+  availability is labelled as a data-source status, and approval/kill-switch/
+  sharing statistics no longer display fabricated values while data is
+  unavailable or loading.
+
 ### Evaluate rule and ML behaviour on the synthetic samples
 
 ```powershell
@@ -1114,8 +1289,9 @@ detections.
   ML reports that are not informational/`info`/`isolation_forest_anomaly`, and
   rejects rule reports that are `info` or `informational=true`. The backend
   re-validates every submitted report and stores `engine`, `severity` and
-  `informational` separately so Phase 2 sharing/mitigation can exclude ML-only
-  alerts. No sharing or blocking code exists yet.
+  `informational` separately so sharing and mitigation can exclude ML-only
+  alerts. M4-M6 enforce this exclusion at report ingestion, receiver-side
+  verification and mitigation re-verification.
 
 ## Backend detection APIs
 
@@ -1293,11 +1469,12 @@ protocol errors abort synchronization.
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Backend/contract/agent result: **204 passed** (contracts 51, backend 61, agent
-92; the pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84, the
+Backend/contract/agent result: **239 passed** (contracts 63, backend 69, agent
+107; the pre-M2/M3 baseline was 45 tests, the pre-M4 baseline was 84, the
 pre-M5 baseline was 119, the pre-M6 baseline was 143, the pre-M7 baseline was
-169 and the pre-M8 baseline was 197 tests). Frontend result: **15 passed** in 2
-files via `cd frontend; npm test`. Coverage includes:
+169, the pre-M8 baseline was 197 and the pre-Phase-3 baseline was 204 tests).
+Frontend result: **15 passed** in 2 files via `cd frontend; npm test`. Coverage
+includes:
 
 - Detection contracts: ML/rule disposition validation, ML feature schema,
   forbidden confidence field.
@@ -1413,6 +1590,44 @@ files via `cd frontend; npm test`. Coverage includes:
   reducer idle/loading/live/failed/stale/paused transitions, last-success
   freezing on failure, auto-refresh pause/resume notifications, and formatting
   helpers.
+- Phase 3 contract validation (12 tests in
+  `packages/aegis_contracts/tests/test_phase3_validation.py`): non-finite
+  `NaN`/`+inf`/`-inf` rejection across flow metrics, nested detection/audit/
+  lifecycle details, heartbeat, report and mitigation/attempt/reconcile
+  contracts while valid finite payloads still validate.
+- Phase 3 backend hardening (4 tests in
+  `backend/tests/test_phase3_hardening.py`): bounded declared/chunked/invalid-
+  length request bodies with `413`/`400` envelopes and valid chunked pass-
+  through; non-finite JSON rejection at API boundaries; same-ID detection
+  content-conflict `409`; unauthenticated dashboard reads unable to trigger
+  stale-operation expiry.
+- Phase 3 backend adversarial (4 tests in
+  `backend/tests/test_phase3_backend_adversarial.py`): hostile JSON/types/UUIDs/
+  queries/policy CIDRs/SQL- and LIKE-injection searches/traversals fail closed
+  without state changes or secret leaks; crypto tampering, wrong/rehashed
+  signatures, malformed/empty reports, replay/conflict and ML escalation
+  matrix; atomic rollback of detection and policy transactions on mid-write
+  failure; real SQLite write-lock fail-closed behavior and recovery after lock
+  release.
+- Phase 3 agent adversarial (6 tests in
+  `agent/tests/test_phase3_agent_adversarial.py`): hostile backend replies and
+  HTTP error bodies never leak API keys; corrupt/oversized/invalid-UTF-8 seed
+  and identity documents, hostile agent names and path traversal fail closed
+  without overwriting files; corrupt local SQLite stores fail closed; CLI
+  rejects non-finite/non-positive timeouts and out-of-range report limits;
+  fatal runtime errors redact API/private keys from logs and local error state;
+  CLI error paths never echo credentials.
+- Phase 3 end-to-end integration (9 tests, scenarios A-I, in
+  `agent/tests/test_phase3_integration.py`) exercising the real FastAPI app via
+  `TestClient`, real agent runtime/intel/mitigation/reporting/orchestration
+  modules, real per-agent SQLite stores and backend persistence: autosimulated
+  mitigation; approval-gated flow; multi-agent signed sharing, self-exclusion
+  and pagination; wrong-key rejection plus receiver quarantine/dashboard live
+  verification; kill-switch block/resume; duplicate report/intelligence/
+  mitigation suppression; agent disconnect with pending local result and
+  stale-heartbeat recovery; backend restart recovery requiring evidence/
+  operator confirmation; and uncertain attempts with reconcile, requeue or
+  operator `mark_failed`.
 
 Live three-process M3 verification was also run with real Uvicorn and three
 agent processes: all four rules produced detections owned by the expected
@@ -1493,6 +1708,21 @@ ordering and operator actor filtering; read-sweep non-mutation; and
 operator-token/seed-API-key absence from every dashboard response, backend logs
 and isolated SQLite bytes.
 
+Live Phase 3 verification (`scripts/verify_phase3.py`, run under the isolated
+gitignored `runtime/phase3_live/` directory with a fresh database and loopback
+port per scenario, real Uvicorn processes, real `aegis_agent`/`aegis_backend`
+CLIs and the built M8 SPA) passed **165 checks**. Scenarios A-I cover the
+end-to-end flows above, including scenario G's injected transport loss/stale
+heartbeat, scenario H's real backend stop/restart on the same database with
+reconciliation and explicit `confirm_succeeded`, and scenario I's injected
+`uncertain` outcome followed by reconcile/requeue and `mark_failed`. The
+adversarial phase verifies SPA/deep-link and dashboard auth boundaries,
+literal search escaping, oversized `413` rejection without mutation, malformed
+operator payload `422`, non-finite CLI timeout rejection, bounded local seed
+reads and credential-free `show` output; the final secret scan checks command
+outputs, dashboard payloads, backend logs and every scenario database for
+operator-token, API-key and private-key material.
+
 ## Why it is built this way
 
 - **Database choice.** Docker Desktop and PostgreSQL are not installed on this
@@ -1523,8 +1753,9 @@ and isolated SQLite bytes.
 - **Two local files with different jobs.** `identity.json` is the durable
   identity and credential bundle (atomic replace, best-effort `0600`).
   `state.sqlite3` is a small local key/value database caching the latest policy
-  snapshot, heartbeat counters and signed threat reports per detection; it is
-  the place later milestones can grow an outbox and processed-ID set.
+  snapshot, heartbeat counters and signed threat reports per detection;
+  `mitigation.sqlite3` separately owns the local decisions/actions/blocks,
+  operation links and retryable audit outbox.
 - **Agent-generated detection IDs.** The agent owns the ID, which makes replay
   retries idempotent and lets the backend reject one node re-using another
   node's ID. The backend still owns `node_id` attribution, `received_at` and
@@ -1553,6 +1784,15 @@ and isolated SQLite bytes.
   selected by ID, so the CLI cannot be used to sign arbitrary input.
 
 ## Security notes and known limitations
+
+The Phase 3 findings, fixes, verification evidence and residual-risk register
+are in [`SECURITY.md`](SECURITY.md). That assessment is a maintainer
+self-assessment with automated tests, not an independent penetration test or
+production-security certification. Phase 3 adds fail-closed request-body limits
+(default 2 MiB, `AEGIS_MAX_REQUEST_BODY_BYTES`), non-finite number rejection,
+bounded 64 KiB local identity/seed reads, strict finite CLI timeouts, bounded
+`report --limit`, literal dashboard search and live `trusted_count`
+verification; the limitations below still apply.
 
 - Development traffic uses plain HTTP on `127.0.0.1`; TLS is not configured. Do
   not send these credentials over a shared network without TLS in front.

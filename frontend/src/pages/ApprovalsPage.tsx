@@ -4,7 +4,7 @@ import type { PageProps } from "../pageTypes";
 import { usePolling } from "../usePolling";
 import type { ApprovalList, PolicyMonitoring } from "../types";
 import { formatDateTime, formatNumber, humanize, sortedEntries } from "../format";
-import { BarList, DonutChart } from "../components/Charts";
+import { BarList, DonutChart, InlineNotice } from "../components/Charts";
 import {
   Badge,
   EmptyState,
@@ -53,38 +53,71 @@ export function ApprovalsPage({ token, refreshMs }: PageProps) {
             authenticated operator mutations outside the monitoring view.
           </p>
         </div>
+        <div className="badge-row">
+          <Badge tone="info">Read-only view</Badge>
+          {data && (
+            <Badge tone={(data.status_counts.pending ?? 0) > 0 ? "warn" : "ok"}>
+              {formatNumber(data.status_counts.pending ?? 0)} pending
+            </Badge>
+          )}
+        </div>
       </div>
 
       {error && (
         <ErrorBanner message={error} code={errorCode} stale={!!data} onRetry={refresh} />
       )}
 
-      <div className="stat-grid stat-grid-compact">
-        <StatCard
-          label="Pending approvals"
-          value={formatNumber(data?.status_counts.pending ?? 0)}
-          hint="Awaiting operator decision"
-          tone={(data?.status_counts.pending ?? 0) > 0 ? "warn" : "ok"}
-        />
-        <StatCard
-          label="Approved"
-          value={formatNumber(data?.status_counts.approved ?? 0)}
-          hint="Operator approved requests"
-          tone="ok"
-        />
-        <StatCard
-          label="Rejected"
-          value={formatNumber(data?.status_counts.rejected ?? 0)}
-          hint="Operator rejected requests"
-          tone="danger"
-        />
-        <StatCard
-          label="Kill switches enabled"
-          value={formatNumber(policy.data?.kill_switch_enabled_count ?? 0)}
-          hint="Agents blocking mitigation execution"
-          tone={(policy.data?.kill_switch_enabled_count ?? 0) > 0 ? "danger" : "ok"}
-        />
-      </div>
+      {data && (data.status_counts.pending ?? 0) > 0 && (
+        <InlineNotice tone="warn">
+          <strong>
+            {formatNumber(data.status_counts.pending ?? 0)} approval request
+            {(data.status_counts.pending ?? 0) === 1 ? "" : "s"} awaiting operator decision.
+          </strong>{" "}
+          Approve or reject through the authenticated operator API/CLI; this console is
+          read-only.
+        </InlineNotice>
+      )}
+      {policy.data && policy.data.kill_switch_enabled_count > 0 && (
+        <InlineNotice tone="danger">
+          <strong>
+            Kill switch enabled on {formatNumber(policy.data.kill_switch_enabled_count)}{" "}
+            agent{policy.data.kill_switch_enabled_count === 1 ? "" : "s"}.
+          </strong>{" "}
+          Mitigation execution is blocked until an operator changes the policy outside
+          this dashboard.
+        </InlineNotice>
+      )}
+
+      {data && (
+        <div className="stat-grid stat-grid-compact">
+          <StatCard
+            label="Pending approvals"
+            value={formatNumber(data.status_counts.pending ?? 0)}
+            hint="Awaiting operator decision"
+            tone={(data.status_counts.pending ?? 0) > 0 ? "warn" : "ok"}
+          />
+          <StatCard
+            label="Approved"
+            value={formatNumber(data.status_counts.approved ?? 0)}
+            hint="Operator approved requests"
+            tone="ok"
+          />
+          <StatCard
+            label="Rejected"
+            value={formatNumber(data.status_counts.rejected ?? 0)}
+            hint="Operator rejected requests"
+            tone="danger"
+          />
+          {policy.data && (
+            <StatCard
+              label="Kill switches enabled"
+              value={formatNumber(policy.data.kill_switch_enabled_count)}
+              hint="Agents blocking mitigation execution"
+              tone={policy.data.kill_switch_enabled_count > 0 ? "danger" : "ok"}
+            />
+          )}
+        </div>
+      )}
 
       <div className="grid-two">
         <Panel title="Approval status distribution">
@@ -201,8 +234,8 @@ export function ApprovalsPage({ token, refreshMs }: PageProps) {
           />
         ) : (
           <>
-            <div className="table-wrap">
-              <table className="data-table">
+            <div className="table-wrap" role="region" aria-label="Approval requests" tabIndex={0}>
+              <table className="data-table data-table-wide">
                 <thead>
                   <tr>
                     <th>Approval / indicator</th>
@@ -252,7 +285,7 @@ export function ApprovalsPage({ token, refreshMs }: PageProps) {
         {!policy.data && !policy.error ? (
           <LoadingState />
         ) : policy.data ? (
-          <div className="table-wrap">
+          <div className="table-wrap" role="region" aria-label="Kill switch and agent policy state" tabIndex={0}>
             <table className="data-table">
               <thead>
                 <tr>
@@ -283,15 +316,20 @@ export function ApprovalsPage({ token, refreshMs }: PageProps) {
                     </td>
                     <td>v{item.policy_version}</td>
                     <td>
-                      {sortedEntries(data?.status_counts ?? {}) &&
-                        formatNumber(
-                          data?.items.filter(
-                            (approval) =>
-                              approval.node_name === item.name &&
-                              approval.status === "pending",
-                          ).length ?? 0,
-                        )}
-                      <span className="muted small"> in current page</span>
+                      {data ? (
+                        <>
+                          {formatNumber(
+                            data.items.filter(
+                              (approval) =>
+                                approval.node_name === item.name &&
+                                approval.status === "pending",
+                            ).length,
+                          )}
+                          <span className="muted small"> in current page</span>
+                        </>
+                      ) : (
+                        <span className="muted small">Approvals unavailable</span>
+                      )}
                     </td>
                   </tr>
                 ))}

@@ -1,7 +1,8 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 import type { Availability } from "../types";
 import { formatNumber, humanize, shortId } from "../format";
+import { Icon } from "./icons";
 
 export function Panel({
   title,
@@ -193,8 +194,16 @@ export function EmptyState({
 export function LoadingState({ label = "Loading backend data…" }: { label?: string }) {
   return (
     <div className="loading-state" role="status">
-      <span className="spinner" aria-hidden="true" />
-      {label}
+      <div className="loading-skeleton" aria-hidden="true">
+        <span className="skeleton skeleton-heading" />
+        <span className="skeleton skeleton-row" />
+        <span className="skeleton skeleton-row skeleton-short" />
+        <span className="skeleton skeleton-row skeleton-shorter" />
+      </div>
+      <span className="loading-label">
+        <span className="spinner" aria-hidden="true" />
+        {label}
+      </span>
     </div>
   );
 }
@@ -276,10 +285,54 @@ export function Drawer({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const drawerRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !drawerRef.current) return;
+      const focusables = Array.from(
+        drawerRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => element.offsetParent !== null);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !drawerRef.current.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = previousOverflow;
+      previousFocus?.focus();
+    };
+  }, [open]);
+
   if (!open) return null;
   return (
     <div className="drawer-backdrop" role="presentation" onClick={onClose}>
       <aside
+        ref={drawerRef}
         className="drawer"
         role="dialog"
         aria-modal="true"
@@ -292,11 +345,13 @@ export function Drawer({
             {subtitle && <p className="panel-subtitle">{subtitle}</p>}
           </div>
           <button
+            ref={closeRef}
             type="button"
-            className="button button-ghost"
+            className="button button-secondary button-small"
             onClick={onClose}
             aria-label="Close details"
           >
+            <Icon name="close" size={14} />
             Close
           </button>
         </header>

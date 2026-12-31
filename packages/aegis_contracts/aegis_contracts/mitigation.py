@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from aegis_contracts.models import (
     PolicyMode,
     canonicalize_allowlist,
+    ensure_finite_numbers,
 )
 
 
@@ -256,7 +257,7 @@ class ApprovalDecisionResponse(BaseModel):
 class MitigationAuditEventCreate(BaseModel):
     """Agent-authored immutable local audit event mirrored to the backend."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     event_id: UUID
     action: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_.]*$")
@@ -264,6 +265,12 @@ class MitigationAuditEventCreate(BaseModel):
     entity_id: str = Field(min_length=1, max_length=64)
     details: dict[str, Any] = Field(default_factory=dict)
     occurred_at: datetime
+
+    @field_validator("details")
+    @classmethod
+    def _finite_details(cls, value: dict[str, Any]) -> dict[str, Any]:
+        ensure_finite_numbers(value)
+        return value
 
     @field_validator("occurred_at")
     @classmethod

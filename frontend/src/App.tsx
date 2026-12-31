@@ -2,6 +2,7 @@ import {
   Component,
   useCallback,
   useEffect,
+  useRef,
   useState,
   type FormEvent,
   type ReactNode,
@@ -23,12 +24,15 @@ import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { AnalyticsPage } from "./pages/AnalyticsPage";
 import type { PageProps } from "./pageTypes";
+import { BrandMark, Icon, type IconName } from "./components/icons";
 
 interface SectionDefinition {
   id: string;
   label: string;
   code: string;
   description: string;
+  group: "Monitor" | "Operate" | "Investigate";
+  icon: IconName;
   component: (props: PageProps) => ReactNode;
 }
 
@@ -38,6 +42,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Overview",
     code: "OV",
     description: "Security posture summary",
+    group: "Monitor",
+    icon: "overview",
     component: OverviewPage,
   },
   {
@@ -45,6 +51,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Agent Monitoring",
     code: "AG",
     description: "Registration, heartbeat & health",
+    group: "Monitor",
+    icon: "agents",
     component: AgentsPage,
   },
   {
@@ -52,6 +60,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Threat Reports",
     code: "TR",
     description: "Signed reports & verification",
+    group: "Monitor",
+    icon: "threats",
     component: ThreatsPage,
   },
   {
@@ -59,6 +69,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Intelligence Sharing",
     code: "TI",
     description: "Shared intelligence & origins",
+    group: "Monitor",
+    icon: "intelligence",
     component: IntelligenceSharingPage,
   },
   {
@@ -66,6 +78,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Policy Decisions",
     code: "PO",
     description: "Policy snapshots & outcomes",
+    group: "Operate",
+    icon: "policy",
     component: PolicyPage,
   },
   {
@@ -73,6 +87,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Approvals & Kill Switch",
     code: "AP",
     description: "Approval queue & emergency stop",
+    group: "Operate",
+    icon: "approvals",
     component: ApprovalsPage,
   },
   {
@@ -80,6 +96,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Mitigation Lifecycle",
     code: "MI",
     description: "Attempts, retries & recovery",
+    group: "Operate",
+    icon: "mitigation",
     component: MitigationPage,
   },
   {
@@ -87,6 +105,8 @@ const SECTIONS: SectionDefinition[] = [
     label: "Activity Timeline",
     code: "AC",
     description: "System audit feed",
+    group: "Investigate",
+    icon: "activity",
     component: ActivityPage,
   },
   {
@@ -94,7 +114,18 @@ const SECTIONS: SectionDefinition[] = [
     label: "System Analytics",
     code: "AN",
     description: "Trends, distributions & rates",
+    group: "Investigate",
+    icon: "analytics",
     component: AnalyticsPage,
+  },
+];
+
+const NAV_GROUPS: Array<{ label: SectionDefinition["group"]; items: SectionDefinition[] }> = [
+  { label: "Monitor", items: SECTIONS.filter((section) => section.group === "Monitor") },
+  { label: "Operate", items: SECTIONS.filter((section) => section.group === "Operate") },
+  {
+    label: "Investigate",
+    items: SECTIONS.filter((section) => section.group === "Investigate"),
   },
 ];
 
@@ -158,17 +189,19 @@ function LoginScreen({ onUnlock }: { onUnlock: (token: string) => void }) {
     <div className="auth-screen">
       <div className="auth-card">
         <div className="brand brand-large">
-          <span className="brand-mark" aria-hidden="true">
-            AM
-          </span>
+          <BrandMark size={44} />
           <div>
             <strong>AegisMesh</strong>
-            <span>Centralized security monitoring</span>
+            <span>Security operations console</span>
           </div>
         </div>
-        <h1>Operator sign-in</h1>
-        <p className="muted">
-          This dashboard reads live data from the authenticated operator APIs
+        <p className="auth-kicker">
+          <span className="status-dot" aria-hidden="true" />
+          Restricted operator access
+        </p>
+        <h1>Sign in to monitor</h1>
+        <p className="muted auth-lead">
+          This read-only console reads live data from the authenticated operator APIs
           (<code>/api/v1/operator/dashboard/*</code>). Enter the operator bearer token
           configured as <code>AEGIS_OPERATOR_TOKEN</code> on the backend.
         </p>
@@ -188,6 +221,7 @@ function LoginScreen({ onUnlock }: { onUnlock: (token: string) => void }) {
           </label>
           {validationError && <p className="form-error">{validationError}</p>}
           <button type="submit" className="button button-primary button-wide">
+            <Icon name="lock" size={15} />
             Unlock dashboard
           </button>
         </form>
@@ -219,10 +253,20 @@ function DashboardShell({
 }) {
   const [activeSection, setActiveSection] = useState(sectionFromHash);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [refreshSeconds, setRefreshSeconds] = useState(10);
   const paused = useAutoRefreshPaused();
   const sync = useSyncSummary();
   const connection = connectionState(sync);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const sidebarCloseRef = useRef<HTMLButtonElement>(null);
+
+  const closeMobileNav = useCallback((restoreFocus = true) => {
+    setSidebarOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => menuButtonRef.current?.focus());
+    }
+  }, []);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -231,6 +275,24 @@ function DashboardShell({
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    let frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(() => sidebarCloseRef.current?.focus());
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeMobileNav();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [sidebarOpen, closeMobileNav]);
 
   const navigate = useCallback((sectionId: string) => {
     const nextHash = `#/${sectionId}`;
@@ -255,40 +317,82 @@ function DashboardShell({
   };
 
   return (
-    <div className={`app-shell ${sidebarOpen ? "sidebar-open" : ""}`}>
-      <aside className="sidebar" aria-label="Dashboard navigation">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            AM
-          </span>
-          <div>
+    <div
+      className={`app-shell ${sidebarOpen ? "sidebar-open" : ""} ${
+        sidebarCollapsed ? "sidebar-collapsed" : ""
+      }`}
+    >
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
+      <aside id="dashboard-sidebar" className="sidebar" aria-label="Dashboard navigation">
+        <div className="brand sidebar-brand">
+          <BrandMark size={34} />
+          <div className="brand-copy">
             <strong>AegisMesh</strong>
-            <span>Security monitoring</span>
+            <span>Security operations</span>
           </div>
+          <button
+            ref={sidebarCloseRef}
+            type="button"
+            className="button button-secondary button-small sidebar-close"
+            onClick={() => closeMobileNav()}
+            aria-label="Close navigation"
+            title="Close navigation"
+          >
+            <Icon name="close" size={14} />
+          </button>
         </div>
-        <nav className="nav-list">
-          {SECTIONS.map((section) => (
-            <button
-              key={section.id}
-              type="button"
-              className={`nav-item ${section.id === current.id ? "nav-active" : ""}`}
-              onClick={() => navigate(section.id)}
-              aria-current={section.id === current.id ? "page" : undefined}
-              title={section.description}
-            >
-              <span className="nav-code" aria-hidden="true">
-                {section.code}
-              </span>
-              <span className="nav-label">{section.label}</span>
-            </button>
+        <nav className="nav-list" aria-label="Primary modules">
+          {NAV_GROUPS.map((group) => (
+            <div className="nav-group" key={group.label}>
+              <span className="nav-group-label">{group.label}</span>
+              {group.items.map((section) => (
+                <button
+                  key={section.id}
+                  type="button"
+                  className={`nav-item ${section.id === current.id ? "nav-active" : ""}`}
+                  onClick={() => navigate(section.id)}
+                  aria-current={section.id === current.id ? "page" : undefined}
+                  aria-label={section.label}
+                  title={`${section.label} — ${section.description}`}
+                >
+                  <span className="nav-icon" aria-hidden="true">
+                    <Icon name={section.icon} size={18} />
+                  </span>
+                  <span className="nav-label">{section.label}</span>
+                  <span className="nav-code" aria-hidden="true">
+                    {section.code}
+                  </span>
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
-        <div className="sidebar-footer">
-          <span className="readonly-tag">Read-only operator view</span>
-          <p>
-            Mutations remain on the authenticated operator APIs and CLI. Dashboard
-            polling only issues GET requests.
-          </p>
+        <div className="sidebar-bottom">
+          <button
+            type="button"
+            className="sidebar-toggle"
+            onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-pressed={sidebarCollapsed}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          >
+            <Icon name={sidebarCollapsed ? "expand" : "collapse"} size={17} />
+            <span className="collapse-label">
+              {sidebarCollapsed ? "Expand rail" : "Collapse rail"}
+            </span>
+          </button>
+          <div className="sidebar-footer">
+            <span className="readonly-tag">
+              <Icon name="shield" size={13} />
+              Read-only operator view
+            </span>
+            <p>
+              Mutations remain on the authenticated operator APIs and CLI. Dashboard
+              polling only issues GET requests.
+            </p>
+          </div>
         </div>
       </aside>
 
@@ -297,7 +401,7 @@ function DashboardShell({
           type="button"
           className="sidebar-scrim"
           aria-label="Close navigation"
-          onClick={() => setSidebarOpen(false)}
+          onClick={() => closeMobileNav()}
         />
       )}
 
@@ -305,37 +409,44 @@ function DashboardShell({
         <header className="topbar">
           <div className="topbar-left">
             <button
+              ref={menuButtonRef}
               type="button"
               className="button button-secondary menu-button"
               onClick={() => setSidebarOpen((open) => !open)}
               aria-label="Toggle navigation"
               aria-expanded={sidebarOpen}
+              aria-controls="dashboard-sidebar"
             >
-              Menu
+              <Icon name="menu" size={17} />
+              <span>Menu</span>
             </button>
-            <div>
+            <div className="topbar-heading">
               <span className="topbar-section">{current.label}</span>
               <span className="topbar-sub">{current.description}</span>
             </div>
           </div>
           <div className="topbar-right">
-            <span
-              className={`connection-pill connection-${connection}`}
-              title={
-                sync.lastError
-                  ? `Last error: ${sync.lastError}`
-                  : "Polling status across active dashboard requests"
-              }
-            >
-              <span className="status-dot" aria-hidden="true" />
-              {connectionLabel[connection]}
-              {sync.consecutiveFailures > 1 && ` (${sync.consecutiveFailures} failures)`}
-            </span>
-            <span className="last-sync" title={formatDateTime(sync.lastSuccessAt)}>
-              Last sync: {sync.lastSuccessAt ? formatClock(sync.lastSuccessAt) : "never"}
-            </span>
+            <div className="topbar-status" role="status" aria-live="polite">
+              <span
+                className={`connection-pill connection-${connection}`}
+                title={
+                  sync.lastError
+                    ? `Last error: ${sync.lastError}`
+                    : "Polling status across active dashboard requests"
+                }
+              >
+                <span className="status-dot" aria-hidden="true" />
+                {connectionLabel[connection]}
+                {sync.consecutiveFailures > 1 && ` (${sync.consecutiveFailures} failures)`}
+              </span>
+              <span className="last-sync" title={formatDateTime(sync.lastSuccessAt)}>
+                <span className="last-sync-label">Last sync</span>
+                <strong>{sync.lastSuccessAt ? formatClock(sync.lastSuccessAt) : "never"}</strong>
+              </span>
+            </div>
+            <span className="topbar-divider" aria-hidden="true" />
             <label className="topbar-control">
-              <span>Auto-refresh</span>
+              <span>Refresh</span>
               <select
                 value={refreshSeconds}
                 onChange={(event) => setRefreshSeconds(Number(event.target.value))}
@@ -349,19 +460,31 @@ function DashboardShell({
             </label>
             <button
               type="button"
-              className="button button-secondary"
+              className="button button-secondary button-compact"
               onClick={() => setAutoRefreshPaused(!paused)}
               aria-pressed={paused}
+              aria-label={paused ? "Resume polling" : "Pause polling"}
               title="Pauses polling; existing data stays visible and is marked stale"
             >
-              {paused ? "Resume polling" : "Pause polling"}
+              <Icon name={paused ? "play" : "pause"} size={14} />
+              <span>{paused ? "Resume" : "Pause"}</span>
             </button>
-            <button type="button" className="button button-ghost" onClick={onLock}>
+            <span className="topbar-divider" aria-hidden="true" />
+            <span className="operator-chip" title="In-memory read-only operator session">
+              <Icon name="lock" size={13} />
+              Operator session
+            </span>
+            <button
+              type="button"
+              className="button button-ghost button-compact"
+              onClick={onLock}
+              title="Clear the operator token from this tab"
+            >
               Lock
             </button>
           </div>
         </header>
-        <main className="page-content">
+        <main className="page-content" id="main-content" tabIndex={-1}>
           <DashboardErrorBoundary key={current.id}>
             <ActiveComponent token={token} refreshMs={refreshMs} />
           </DashboardErrorBoundary>

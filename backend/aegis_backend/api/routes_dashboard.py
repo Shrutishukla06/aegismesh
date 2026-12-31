@@ -50,7 +50,10 @@ router = APIRouter(
 def _dashboard_db(
     session: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
+    _operator: str = Depends(get_current_operator),
 ) -> Session:
+    # Authentication resolves before this dependency so an unauthenticated
+    # request can never trigger stale-operation expiry (a state change).
     if expire_stale_executing_operations(session, settings):
         session.commit()
     return session

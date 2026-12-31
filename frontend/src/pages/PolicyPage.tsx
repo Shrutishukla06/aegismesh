@@ -48,6 +48,17 @@ export function PolicyPage({ token, refreshMs }: PageProps) {
             decisions. Evaluation remains on agents; this view never evaluates policy.
           </p>
         </div>
+        <div className="badge-row">
+          <Badge tone="info">Read-only view</Badge>
+          {data.kill_switch_enabled_count > 0 ? (
+            <Badge tone="danger">
+              {formatNumber(data.kill_switch_enabled_count)} kill switch
+              {data.kill_switch_enabled_count === 1 ? "" : "es"} enabled
+            </Badge>
+          ) : (
+            <Badge tone="ok">No kill switches enabled</Badge>
+          )}
+        </div>
       </div>
 
       {error && <ErrorBanner message={error} code={errorCode} stale onRetry={refresh} />}
@@ -88,8 +99,8 @@ export function PolicyPage({ token, refreshMs }: PageProps) {
       </div>
 
       <Panel title="Agent policy snapshots">
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="table-wrap" role="region" aria-label="Agent policy snapshots" tabIndex={0}>
+          <table className="data-table data-table-wide">
             <thead>
               <tr>
                 <th>Agent</th>
@@ -196,7 +207,10 @@ export function PolicyPage({ token, refreshMs }: PageProps) {
             <ul className="compact-timeline">
               {policyEvents.data.items.map((event) => (
                 <li key={event.event_id}>
-                  <span className="timeline-dot" aria-hidden="true" />
+                  <span
+                    className={`timeline-dot timeline-dot-${event.category}`}
+                    aria-hidden="true"
+                  />
                   <div>
                     <div className="timeline-head">
                       <strong>{event.summary}</strong>

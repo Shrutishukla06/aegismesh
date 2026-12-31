@@ -112,6 +112,7 @@ export function ActivityPage({ token, refreshMs }: PageProps) {
           <button
             type="button"
             className={`chip-button ${category === "" ? "chip-active" : ""}`}
+            aria-pressed={category === ""}
             onClick={() => {
               setCategory("");
               setOffset(0);
@@ -124,6 +125,7 @@ export function ActivityPage({ token, refreshMs }: PageProps) {
               key={item}
               type="button"
               className={`chip-button ${category === item ? "chip-active" : ""}`}
+              aria-pressed={category === item}
               onClick={() => {
                 setCategory(item);
                 setOffset(0);

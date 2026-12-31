@@ -24,7 +24,7 @@ from aegis_backend.api import (
 )
 from aegis_backend.config import Settings, get_settings
 from aegis_backend.db import create_db_engine, create_session_factory, init_db
-from aegis_backend.errors import register_exception_handlers
+from aegis_backend.errors import error_response, register_exception_handlers
 from aegis_backend.logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def attach_request_id(request: Request, call_next):
         request_id = uuid.uuid4().hex
         request.state.request_id = request_id
+        limit = resolved_settings.max_request_body_bytes
+        declared_length = request.headers.get("content-length")
+        if declared_length is not None:
+            try:
+                declared = int(declared_length)
+            except ValueError:
+                return error_response(
+                    request,
+                    400,
+                    "invalid_content_length",
+                    "Content-Length must be a non-negative integer.",
+                )
+            if declared < 0:
+                return error_response(
+                    request,
+                    400,
+                    "invalid_content_length",
+                    "Content-Length must be a non-negative integer.",
+                )
+            if declared > limit:
+                return error_response(
+                    request,
+                    413,
+                    "request_body_too_large",
+                    "Request body exceeds the configured size limit.",
+                )
+        else:
+            # Chunked or length-less bodies are buffered up to the limit and
+            # cached for the downstream route handler.
+            body = bytearray()
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > limit:
+                    return error_response(
+                        request,
+                        413,
+                        "request_body_too_large",
+                        "Request body exceeds the configured size limit.",
+                    )
+            request._body = bytes(body)  # type: ignore[attr-defined]
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         return response

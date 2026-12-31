@@ -110,7 +110,10 @@ function AgentDetailContent({
         <ul className="compact-timeline">
           {detail.recent_activity.map((event) => (
             <li key={event.event_id}>
-              <span className="timeline-dot" aria-hidden="true" />
+              <span
+                className={`timeline-dot timeline-dot-${event.category}`}
+                aria-hidden="true"
+              />
               <div>
                 <div className="timeline-head">
                   <strong>{event.summary}</strong>
@@ -127,7 +130,7 @@ function AgentDetailContent({
       {detail.recent_operations.length === 0 ? (
         <p className="empty-inline">No mitigation operations for this agent.</p>
       ) : (
-        <div className="table-wrap">
+        <div className="table-wrap" role="region" aria-label="Recent mitigation operations" tabIndex={0}>
           <table className="data-table">
             <thead>
               <tr>
@@ -307,8 +310,8 @@ export function AgentsPage({ token, refreshMs }: PageProps) {
           />
         ) : (
           <>
-            <div className="table-wrap">
-              <table className="data-table">
+            <div className="table-wrap" role="region" aria-label="Registered agents" tabIndex={0}>
+              <table className="data-table data-table-wide">
                 <thead>
                   <tr>
                     <th>Agent</th>
@@ -326,7 +329,18 @@ export function AgentsPage({ token, refreshMs }: PageProps) {
                     <tr
                       key={agent.node_id}
                       className="clickable-row"
+                      tabIndex={0}
+                      aria-label={`Open details for agent ${agent.name}`}
                       onClick={() => setSelected(agent.name)}
+                      onKeyDown={(event) => {
+                        if (
+                          event.target === event.currentTarget &&
+                          (event.key === "Enter" || event.key === " ")
+                        ) {
+                          event.preventDefault();
+                          setSelected(agent.name);
+                        }
+                      }}
                     >
                       <td>
                         <strong>{agent.name}</strong>

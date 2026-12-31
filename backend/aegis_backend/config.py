@@ -30,6 +30,10 @@ class Settings(BaseSettings):
 
     heartbeat_interval_seconds: int = Field(default=3, ge=1, le=60)
     offline_after_seconds: int = Field(default=15, ge=2, le=600)
+    # Upper bound for HTTP request bodies; larger payloads fail closed with 413.
+    max_request_body_bytes: int = Field(
+        default=2 * 1024 * 1024, ge=1024, le=16 * 1024 * 1024
+    )
 
     # Written into generated seed files so agents know where the backend lives.
     agent_backend_url: str = "http://127.0.0.1:8000"

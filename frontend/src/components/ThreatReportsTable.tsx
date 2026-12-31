@@ -17,8 +17,8 @@ export function ThreatReportsTable({
   onSelect: (reportId: string) => void;
 }) {
   return (
-    <div className="table-wrap">
-      <table className="data-table">
+    <div className="table-wrap" role="region" aria-label="Threat reports" tabIndex={0}>
+      <table className="data-table data-table-wide">
         <thead>
           <tr>
             <th>Report</th>
@@ -36,7 +36,18 @@ export function ThreatReportsTable({
             <tr
               key={report.report_id}
               className="clickable-row"
+              tabIndex={0}
+              aria-label={`Open details for threat report ${report.title}`}
               onClick={() => onSelect(report.report_id)}
+              onKeyDown={(event) => {
+                if (
+                  event.target === event.currentTarget &&
+                  (event.key === "Enter" || event.key === " ")
+                ) {
+                  event.preventDefault();
+                  onSelect(report.report_id);
+                }
+              }}
             >
               <td>
                 <strong>{report.title}</strong>

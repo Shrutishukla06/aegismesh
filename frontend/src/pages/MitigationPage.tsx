@@ -9,9 +9,11 @@ import {
   formatRelative,
   humanize,
   shortId,
-  sortedEntries,
 } from "../format";
-import { BarList } from "../components/Charts";
+import {
+  LIFECYCLE_STATE_ORDER,
+  lifecycleStateTone,
+} from "../dashboardView";
 import {
   Badge,
   Drawer,
@@ -122,7 +124,7 @@ function OperationDetailContent({
       {detail.attempts.length === 0 ? (
         <p className="empty-inline">No execution attempts claimed yet.</p>
       ) : (
-        <div className="table-wrap">
+        <div className="table-wrap" role="region" aria-label="Execution attempts" tabIndex={0}>
           <table className="data-table">
             <thead>
               <tr>
@@ -206,6 +208,14 @@ export function MitigationPage({ token, refreshMs }: PageProps) {
             is performed.
           </p>
         </div>
+        <div className="badge-row">
+          <Badge tone="info">Simulation only</Badge>
+          {data && (
+            <Badge tone={(data.state_counts.recovery_required ?? 0) > 0 ? "danger" : "ok"}>
+              {formatNumber(data.state_counts.recovery_required ?? 0)} recovery required
+            </Badge>
+          )}
+        </div>
       </div>
 
       {data && (
@@ -245,22 +255,26 @@ export function MitigationPage({ token, refreshMs }: PageProps) {
               tone="ok"
             />
           </div>
-          <Panel title="Operation lifecycle distribution">
-            <BarList
-              items={sortedEntries(data.state_counts).map(([label, value]) => ({
-                label,
-                value,
-                tone:
-                  label === "succeeded" || label === "recovered"
-                    ? "ok"
-                    : ["failed", "recovery_required", "rejected"].includes(label)
-                      ? "danger"
-                      : ["ready", "executing", "approved"].includes(label)
-                        ? "info"
-                        : "neutral",
-              }))}
-              emptyMessage="No mitigation operations have been registered."
-            />
+          <Panel
+            title="Operation lifecycle states"
+            subtitle="Real operation counts across the full backend lifecycle"
+          >
+            <div className="lifecycle-board">
+              {LIFECYCLE_STATE_ORDER.map((state) => {
+                const count = data.state_counts[state] ?? 0;
+                return (
+                  <div
+                    key={state}
+                    className={`lifecycle-state lifecycle-${lifecycleStateTone(state)} ${
+                      count === 0 ? "lifecycle-zero" : ""
+                    }`}
+                  >
+                    <span>{humanize(state)}</span>
+                    <strong>{formatNumber(count)}</strong>
+                  </div>
+                );
+              })}
+            </div>
           </Panel>
         </>
       )}
@@ -365,8 +379,8 @@ export function MitigationPage({ token, refreshMs }: PageProps) {
           />
         ) : (
           <>
-            <div className="table-wrap">
-              <table className="data-table">
+            <div className="table-wrap" role="region" aria-label="Mitigation operations" tabIndex={0}>
+              <table className="data-table data-table-wide">
                 <thead>
                   <tr>
                     <th>Operation / indicator</th>
@@ -384,7 +398,18 @@ export function MitigationPage({ token, refreshMs }: PageProps) {
                     <tr
                       key={operation.action_id}
                       className="clickable-row"
+                      tabIndex={0}
+                      aria-label={`Open details for operation ${operation.action_id}`}
                       onClick={() => setSelectedId(operation.action_id)}
+                      onKeyDown={(event) => {
+                        if (
+                          event.target === event.currentTarget &&
+                          (event.key === "Enter" || event.key === " ")
+                        ) {
+                          event.preventDefault();
+                          setSelectedId(operation.action_id);
+                        }
+                      }}
                     >
                       <td>
                         <code>{operation.threat_indicator}</code>
